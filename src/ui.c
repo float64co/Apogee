@@ -156,6 +156,13 @@ static void draw_plot(const App *a, Rect r)
     }
 
     Flight e = ground_estimate(&a->setup, &a->g, f);
+    for (int i = DEBRIS; i <= TANK; i++) {
+        const Mark *m = &a->ev.m[i];
+        if (m->state != MARK_LIVE || a->view == VIEW_MOON)
+            continue;
+        double rad = (i == DEBRIS ? DEBRIS_RADIUS : TANK_RADIUS) * k;
+        circle(r, SX(m->x), SY(m->y), fmax(rad, 2.5), i == DEBRIS ? RED : AMBER, 0);
+    }
     double px = SX(e.x), py = SY(e.y);
     int col = r.x + 1 + (int)lround(px) / 2, row = r.y + 1 + (int)lround(py) / 4;
     if (px >= 0 && py >= 0 && px < pw && py < ph)
@@ -264,6 +271,32 @@ static void draw_telemetry(const App *a, Rect r)
     if (a->setup.on[OPT_DELAY])
         len += snprintf(extra + len, sizeof extra - len, "UPLINK %.0fs", uplink_delay(&a->setup, f));
     text(x, y++, a->setup.on[OPT_POWER] && a->g.battery < 0.3 ? RED : TEXT, w, "%s", extra);
+
+    /* the most pressing item on the calendar */
+    static const char *what[] = { "DEBRIS", "TANK", "STORM" };
+    static const int order[] = { DEBRIS, STORM, TANK };
+    for (int j = 0; j < 3; j++) {
+        int i = order[j];
+        const Mark *m = &a->ev.m[i];
+        if (m->state != MARK_LIVE)
+            continue;
+        long s = (long)fmax(0, m->t - f->t);
+        if (i == STORM) {
+            text(x, y++, f->folded ? GREEN : RED, w, f->t < m->t ? "%s in %ld:%02ld  %s"
+                 : "%s now  %ld:%02ld left  %s", what[i],
+                 (f->t < m->t ? s : (long)(m->t + STORM_LENGTH - f->t)) / 3600,
+                 (f->t < m->t ? s : (long)(m->t + STORM_LENGTH - f->t)) / 60 % 60,
+                 f->folded ? "stowed" : "FOLD");
+        } else {
+            int good = i == DEBRIS ? a->miss[i] > DEBRIS_RADIUS
+                                   : a->miss[i] >= 0 && a->miss[i] < TANK_RADIUS;
+            text(x, y++, good ? GREEN : i == DEBRIS ? RED : AMBER, w,
+                 "%s %ld:%02ld  pass %.0f km (%s %.0f)", what[i], s / 3600, s / 60 % 60,
+                 a->miss[i], i == DEBRIS ? "need >" : "need <",
+                 i == DEBRIS ? DEBRIS_RADIUS : TANK_RADIUS);
+        }
+        break;
+    }
 
     const Path *p = &a->path;
     text(x, y++, DIM, w, a->plan == PLAN_IDLE ? "PREDICTED" : "PREDICTED WITH DRAFT");
@@ -384,7 +417,9 @@ static void draw_plan(const App *a, Rect r)
         text(x, y, a->over > 0 ? GREEN : RED, w, a->over > 0 ? "MISSION SUCCESS" : "MISSION LOST");
         if (a->over > 0)
             text(x, y + 1, TEXT, w, "Score %d", a->score);
-        text(x, y + 3, TEXT, w, "r  fly it again   o  missions   q  quit");
+        text(x, y + 3, TEXT, w, !a->setup.campaign ? "r  fly it again   o  missions   q  quit"
+             : a->over > 0 ? "r  next mission   o  shop and repairs   q  quit"
+                           : "r  retry   o  shop and repairs   q  quit");
     } else if (a->plan == PLAN_DRAFT && d->mode == LAUNCH) {
         format_met(met, sizeof met, d->t);
         text(x, y++, AMBER, w, "LAUNCH     %s  (in %.0f s)", met, d->t - a->f.t);
@@ -434,7 +469,7 @@ static void draw_plan(const App *a, Rect r)
             text(x, y++, i == 0 && burning(&a->f) ? AMBER : TEXT, w, "%s %-10s %5.0f m/s %3.0f%%",
                  met, mode_names[b->mode], b->dv - b->done, fmin(b->throttle, a->f.cap) * 100);
         }
-        text(x, r.y + r.h - 3, DIM, w, "n burn  x scrub  f fold  o options  Tab view");
+        text(x, r.y + r.h - 3, DIM, w, "n burn x scrub f fold j skip o menu Tab");
         text(x, r.y + r.h - 2, DIM, w, "space hold  ,/. warp  +/- zoom  r  q");
     }
 }
@@ -524,35 +559,59 @@ static void flush_screen(void)
 
 static void draw_modal(const App *a)
 {
-    Rect r = { (W - 88) / 2, (H - 23) / 2, 88, 23 };
+    const Setup *m = &a->menu;
+    const Campaign *c = &a->camp;
+    int tall = 20 + OPTIONS - 7 + (m->campaign ? SHOP_ROWS : 0);
+    Rect r = { (W - 88) / 2, (H - tall) / 2, 88, tall };
     for (int j = 0; j < r.h; j++)
         for (int i = 0; i < r.w; i++)
             put(r.x + i, r.y + j, ' ', TEXT);
     panel(r, "MISSION BRIEFING");
-    int x = r.x + 3, y = r.y + 2, w = r.w - 6;
-    const Setup *m = &a->menu;
+    int x = r.x + 3, y = r.y + 1, w = r.w - 6;
+#define ROW(n) (a->cursor == (n) ? BLUE : TEXT), w
+#define MARK(n) (a->cursor == (n) ? '>' : ' ')
 
-    text(x, y++, a->cursor == 0 ? BLUE : TEXT, w, "%c MISSION   < %s >",
-         a->cursor == 0 ? '>' : ' ', mission_labels[m->mission].name);
-    text(x + 4, y++, TEXT, w - 4, "%s", mission_labels[m->mission].help);
+    if (m->campaign)
+        text(x, y++, ROW(ROW_CAMPAIGN), "%c CAMPAIGN  < ON >   flight %d   credits %d   damage %d",
+             MARK(ROW_CAMPAIGN), c->stage + 1, c->credits, campaign_damage(c));
+    else
+        text(x, y++, ROW(ROW_CAMPAIGN), "%c CAMPAIGN  < OFF >", MARK(ROW_CAMPAIGN));
+    text(x, y++, ROW(ROW_MISSION), m->campaign ? "%c MISSION     %s" : "%c MISSION   < %s >",
+         MARK(ROW_MISSION), mission_labels[m->mission].name);
     text(x + 4, y++, GREEN, w - 4, "%s", mission_goal[m->mission]);
-    text(x, y++, a->cursor == 1 ? BLUE : TEXT, w, "%c LAUNCH    < %s >", a->cursor == 1 ? '>' : ' ',
+    text(x, y++, ROW(ROW_LAUNCH), "%c LAUNCH    < %s >", MARK(ROW_LAUNCH),
          m->mission == AEROBRAKE ? "already in high orbit"
          : m->direct ? "STRAIGHT UP" : "PARKING ORBIT");
     y++;
     text(x, y++, DIM, w, "MECHANICS");
     for (int i = 0; i < OPTIONS; i++) {
-        int sel = a->cursor == i + 2;
+        int sel = a->cursor == ROW_OPTIONS + i;
         text(x, y, sel ? BLUE : m->on[i] ? WHITE : DIM, 27, "%c [%c] %s",
              sel ? '>' : ' ', m->on[i] ? 'x' : ' ', option_labels[i].name);
         text(x + 28, y++, sel ? TEXT : DIM, w - 28, "%s", option_labels[i].help);
     }
-    y += 2;
-    text(x, y++, TEXT, w, "up/down select   space toggle   left/right change");
-    int changed = !a->started || memcmp(m, &a->setup, sizeof *m);
+    if (m->campaign) {
+        y++;
+        for (int i = 0; i < UPGRADES; i++, y++) {
+            int sel = a->cursor == ROW_SHOP + i;
+            text(x, y, sel ? BLUE : TEXT, 27, "%c %s", sel ? '>' : ' ', upgrade_labels[i].name);
+            text(x + 28, y, DIM, w - 28, "%s  %s", c->have[i] ? "FITTED" : "2000",
+                 upgrade_labels[i].help);
+        }
+        text(x, y++, ROW(ROW_SHOP + UPGRADES), "%c Repair the probe (%d)",
+             MARK(ROW_SHOP + UPGRADES), REPAIR_COST);
+        text(x, y++, ROW(ROW_SHOP + UPGRADES + 1), "%c Start the campaign over",
+             MARK(ROW_SHOP + UPGRADES + 1));
+    }
+    y++;
+    text(x, y++, TEXT, w, "up/down select   space toggle or buy   left/right change");
+    int changed = !a->started || (a->over > 0 && a->setup.campaign)
+                  || memcmp(m, &a->setup, sizeof *m);
     text(x, y++, changed ? AMBER : TEXT, w, "%s",
-         !a->started ? "Enter  begin" : changed ? "Enter  restart with these   Esc  discard"
+         !a->started ? "Enter  begin" : changed ? "Enter  fly these   Esc  discard"
                                                 : "Enter  resume");
+#undef ROW
+#undef MARK
 }
 
 void ui_draw(const App *a, int cols, int rows)
@@ -573,7 +632,7 @@ void ui_draw(const App *a, int cols, int rows)
     static const int warps[] = { 1, 10, 60, 600, 3600, 21600 };
     char met[32];
     format_met(met, sizeof met, a->f.t);
-    text(1, 0, BLUE, W, "APOGEE  MISSION CONTROL");
+    text(1, 0, BLUE, W, a->skip ? "APOGEE  SKIPPING AHEAD" : "APOGEE  MISSION CONTROL");
     text(27, 0, WHITE, W, "%s", met);
     text(45, 0, a->paused ? AMBER : TEXT, W, a->paused ? "HOLD" : "WARP %dx", warps[a->warp]);
     const char *goal = mission_goal[a->f.mission];
@@ -581,7 +640,7 @@ void ui_draw(const App *a, int cols, int rows)
     text(gx > 58 ? gx : 58, 0, DIM, W, "%s", goal);
 
     int side = 40, bottom = 10, main_h = H - 1 - bottom;
-    int veh_h = main_h - 14;
+    int veh_h = main_h - 15;
     if (veh_h > 16)
         veh_h = 16;
     draw_plot(a, (Rect){ 0, 1, W - side, main_h });

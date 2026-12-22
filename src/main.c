@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include "ui.h"
 
+#define VERSION "0.0.1"
 #define FRAME_MS 33
 #define SLOW_WARP 1     /* index of 10x: the most allowed under load */
 
@@ -24,6 +25,14 @@ static App app;
 static struct termios saved;
 static volatile sig_atomic_t stop;
 
+static void end_skip(void)
+{
+    if (app.skip) {
+        app.skip = 0;
+        app.warp = SLOW_WARP;
+    }
+}
+
 static void note(const char *fmt, ...)
 {
     char met[32], msg[64];
@@ -34,6 +43,7 @@ static void note(const char *fmt, ...)
     format_met(met, sizeof met, app.f.t);
     snprintf(app.log[app.nlog % LOG_LINES], sizeof app.log[0], "%s  %s", met, msg);
     app.nlog++;
+    end_skip();         /* anything worth saying is worth stopping for */
 }
 
 static void predict(void)
@@ -94,20 +104,35 @@ static void predict(void)
     }
     p->c3 = f.vx * f.vx + f.vy * f.vy - 2 * EARTH_MU / hypot(f.x, f.y);
     p->status = f.status;
+    for (int i = DEBRIS; i <= TANK; i++) {
+        Flight est = ground_estimate(&app.setup, &app.g, &app.f);
+        if (app.plan != PLAN_IDLE)
+            flight_add_burn(&est, app.draft);
+        app.miss[i] = events_miss(&app.ev.m[i], &est);
+    }
 }
 
 static void restart(void)
 {
     static unsigned long long flights;
     Setup s = app.menu;
-    app = (App){ .zoom = 1, .setup = s, .menu = s, .started = 1 };
+    Campaign camp = app.camp;
+    if (s.campaign)
+        s.mission = app.menu.mission = campaign_mission(&camp);
+    app = (App){ .zoom = 1, .setup = s, .menu = s, .started = 1, .camp = camp };
     mission_setup(&app.f, s.mission);
     gremlins_init(&app.g, (unsigned long long)time(NULL) + ++flights);
     if (s.direct && s.mission != AEROBRAKE)
         flight_pad(&app.f, app.f.moon_phase);
     body_init(&app.body);
+    if (s.campaign) {
+        campaign_apply(&app.camp, &app.f, &app.body);
+        if (app.camp.have[UP_TRACKING])
+            app.g.sharpness = 0.5;
+    }
     if (!s.on[OPT_DAMAGE])
         body_toughen(&app.body);
+    events_init(&app.ev, s.on[OPT_TARGETS], s.mission);
     app.view = s.mission == FLYBY || s.mission == FREE_RETURN ? VIEW_EARTH : VIEW_SYSTEM;
     if (s.mission == AEROBRAKE) {
         app.zoom = 3.5;
@@ -121,7 +146,18 @@ static void restart(void)
         note("Parking orbit, 300 km. You have the room.");
         note("Plot your burn: press n.");
     }
+    if (s.campaign)
+        note("Campaign flight %d. %d damaged struts.", app.camp.stage + 1,
+             campaign_damage(&app.camp));
     predict();
+}
+
+static const char *save_path(void)
+{
+    static char path[512];
+    const char *home = getenv("HOME");
+    snprintf(path, sizeof path, "%s/.apogee_campaign", home ? home : ".");
+    return path;
 }
 
 static void end_mission(int result, const char *why)
@@ -134,7 +170,12 @@ static void end_mission(int result, const char *why)
         int whole = 0;
         for (int i = 0; i < app.body.ns; i++)
             whole += !app.body.s[i].broken;
-        app.score = mission_score(&app.setup, &app.f, (double)whole / app.body.ns);
+        app.score = mission_score(&app.setup, &app.f, (double)whole / app.body.ns) + app.bonus;
+        if (app.setup.campaign) {
+            campaign_won(&app.camp, &app.f, &app.body, app.score);
+            if (!campaign_save(&app.camp, save_path()))
+                note("Couldn't save the campaign!");
+        }
     }
     note("%s", why);
 }
@@ -150,6 +191,62 @@ static void slow_to(int index)
         app.warp = index;
 }
 
+/* Something on the calendar was announced or came to pass. */
+static void on_mark(int kind)
+{
+    const Mark *m = &app.ev.m[kind];
+    int live = m->state == MARK_LIVE, hit = m->state == MARK_HIT;
+    char met[32];
+    format_met(met, sizeof met, m->t);
+    switch (kind) {
+    case DEBRIS:
+        if (live) {
+            note("FIDO: debris on our path at %s!", met);
+        } else if (!hit) {
+            note("Debris went by. Well flown.");
+        } else if (app.setup.on[OPT_DAMAGE]) {
+            /* shear off the outer end of the starboard array */
+            for (int i = 0; i < app.body.ns; i++) {
+                const Spring *s = &app.body.s[i];
+                const Node *a = &app.body.n[s->a], *b = &app.body.n[s->b];
+                if (a->part == PANEL_R && fabs(a->y) < 4 && fabs(b->y) > 4)
+                    body_snap(&app.body, i);
+            }
+            note("Debris strike!");
+        } else {
+            app.f.dv_left = fmax(0, app.f.dv_left - 100);
+            note("Debris strike! A tank is holed.");
+        }
+        break;
+    case TANK:
+        if (live) {
+            note("A drifting tank! Rendezvous %s.", met);
+        } else if (hit) {
+            app.f.dv_left += TANK_DV;
+            app.bonus += 500;
+            note("Tank captured: +%.0f m/s.", TANK_DV);
+        } else {
+            note("The tank is gone.");
+        }
+        break;
+    case STORM:
+        if (live)
+            note("Solar storm at %s. Fold (f) by then.", met);
+        else
+            note("Storm over. Deploy when ready.");
+        break;
+    case FARSIDE:
+        app.bonus += 500;
+        note("Far-side photographs in the can. +500");
+        break;
+    case SKIM:
+        app.bonus += 500;
+        note("Under %.0f km! What a view. +500", SKIM_ALT);
+        break;
+    }
+    slow_to(SLOW_WARP);
+}
+
 /* Move the mission on by one frame of real time. */
 static void tick(double real)
 {
@@ -162,9 +259,12 @@ static void tick(double real)
         had[0] = had[1] = had[2] = 1;
     }
 
-    if (burning(f) || drag_accel(f) > 0.05)
+    if (burning(f) || drag_accel(f) > 0.05) {
         slow_to(SLOW_WARP);
-    double left = real * warps[app.warp];
+        end_skip();
+    }
+    int skipping = app.skip;
+    double left = real * warps[skipping ? NWARPS - 1 : app.warp];
     int result = 0;
     while (left > 1e-9 && f->status == FLYING && !result) {
         double before = f->t, h = left;
@@ -176,6 +276,14 @@ static void tick(double real)
             } else {
                 h = fmin(h, app.fold_at - f->t);
             }
+        }
+        h = events_clip(&app.ev, f->t, h);
+        if (app.skip && f->nburn) {     /* stop a minute short of ignition */
+            double short_of = f->burns[0].t - 60 - f->t;
+            if (short_of > 1e-6)
+                h = fmin(h, short_of);
+            else if (short_of > -1)
+                note("One minute to ignition.");
         }
         if (f->pad && f->nburn && f->burns[0].mode == LAUNCH && !f->burns[0].started)
             on_ignition(&app.setup, &app.g, f);
@@ -208,9 +316,20 @@ static void tick(double real)
         if (fault)
             slow_to(SLOW_WARP);
 
+        if (app.g.first_burn >= 0)
+            events_schedule(&app.ev, &app.g, f->t, app.setup.on[OPT_EVENTS],
+                            app.setup.on[OPT_TARGETS]);
+        Flight est = ground_estimate(&app.setup, &app.g, f);
+        int mark = events_step(&app.ev, f, &est, f->t - before);
+        if (mark >= 0)
+            on_mark(mark);
         result = mission_result(f, &app.g);
-        if (app.warp > SLOW_WARP && (burning(f) || drag_accel(f) > 0.05))
+        int stopped = app.skip == 0 && skipping;
+        if (stopped || ((skipping || app.warp > SLOW_WARP) && (burning(f) || drag_accel(f) > 0.05))) {
+            if (stopped)
+                slow_to(SLOW_WARP);
             break;      /* slow down before anything dramatic happens */
+        }
     }
 
     double thrust = burning(f) ? fmin(f->burns[0].throttle, f->cap) * ACCEL_MAX : 0;
@@ -229,6 +348,8 @@ static void tick(double real)
         if (soi) {
             note("Lunar sphere of influence. The Moon has us.");
             slow_to(3);     /* 600x: don't blink and miss it */
+        } else if (f->mission == FLYBY && f->moon_best > FLYBY_HIGH) {
+            note("Pass missed. Burn to try again, or r.");
         } else {
             note("Leaving the Moon. Closest was %.0f km.", f->moon_best);
         }
@@ -263,6 +384,8 @@ static void tick(double real)
         end_mission(-1, "Loss of signal. Vehicle down over Earth.");
     else if (f->status == HIT_MOON)
         end_mission(-1, "Loss of signal. New crater on the Moon.");
+    else if (app.ev.exposed > STORM_LIMIT)
+        end_mission(-1, "The storm cooked the avionics.");
     else if (app.setup.on[OPT_DAMAGE] && drag_accel(f) > 45)
         end_mission(-1, "Vehicle broke up in the atmosphere.");
     else if (!had[2])
@@ -275,6 +398,14 @@ static void tick(double real)
         end_mission(1, "Mission complete. The room is on its feet.");
     else if (result < 0)
         end_mission(-1, "Home, but the corrections cost too much.");
+    else {
+        static double checked;
+        if (f->t < checked || f->t - checked > 3600) {
+            checked = f->t;
+            if (mission_hopeless(f, &app.g))
+                end_mission(-1, "No way to finish from here. Mission lost.");
+        }
+    }
 }
 
 static double queued_launch(void)
@@ -367,19 +498,46 @@ static void menu_key(int key)
 {
     Setup *m = &app.menu;
     int step = key == K_LEFT ? -1 : 1;
+    int rows = ROW_SHOP + (m->campaign ? SHOP_ROWS : 0);
+    int enter = key == '\r' || key == '\n';
+    int shop = app.cursor - ROW_SHOP;
+
     if (key == K_UP || key == 'w' || key == 'k') {
-        app.cursor = (app.cursor + MENU_ROWS - 1) % MENU_ROWS;
+        app.cursor = (app.cursor + rows - 1) % rows;
     } else if (key == K_DOWN || key == 's' || key == 'j') {
-        app.cursor = (app.cursor + 1) % MENU_ROWS;
+        app.cursor = (app.cursor + 1) % rows;
+    } else if (shop >= 0 && (key == ' ' || enter)) {
+        int done = 0;
+        if (shop < UPGRADES) {
+            done = campaign_buy(&app.camp, shop);
+        } else if (shop == UPGRADES) {
+            done = campaign_repair(&app.camp);
+        } else {
+            app.camp = (Campaign){0};
+            m->mission = campaign_mission(&app.camp);
+            app.started = 0;        /* a fresh campaign needs a fresh flight */
+            done = 1;
+        }
+        if (done)
+            campaign_save(&app.camp, save_path());
     } else if (key == K_LEFT || key == K_RIGHT || key == ' ') {
-        if (app.cursor == 0)
+        if (app.cursor == ROW_CAMPAIGN) {
+            m->campaign = !m->campaign;
+            if (m->campaign)
+                m->mission = campaign_mission(&app.camp);
+        } else if (app.cursor == ROW_MISSION && !m->campaign) {
             m->mission = (m->mission + MISSIONS + step) % MISSIONS;
-        else if (app.cursor == 1)
+        } else if (app.cursor == ROW_LAUNCH) {
             m->direct = !m->direct;
-        else
-            m->on[app.cursor - 2] = !m->on[app.cursor - 2];
-    } else if (key == '\r' || key == '\n') {
-        if (!app.started || memcmp(m, &app.setup, sizeof *m))
+        } else if (app.cursor >= ROW_OPTIONS && app.cursor < ROW_SHOP) {
+            m->on[app.cursor - ROW_OPTIONS] = !m->on[app.cursor - ROW_OPTIONS];
+        }
+    } else if (enter) {
+        if (m->campaign)
+            m->mission = campaign_mission(&app.camp);
+        /* A won campaign flight is spent: move on to the next. */
+        if (!app.started || (app.over > 0 && app.setup.campaign)
+            || memcmp(m, &app.setup, sizeof *m))
             restart();
         else
             app.modal = 0;
@@ -398,6 +556,8 @@ static void handle(int key)
     } else if (key == 'o') {
         app.modal = 1;
         app.cursor = 0;
+        if (app.menu.campaign)
+            app.menu.mission = campaign_mission(&app.camp);
     } else if (key == 'r' && (app.over || app.plan == PLAN_IDLE)) {
         restart();
     } else if (key == '\t') {
@@ -409,6 +569,11 @@ static void handle(int key)
         app.zoom = fmax(app.zoom / 1.5, 0.03);
     } else if (app.over) {
         return;
+    } else if (key == 'j' && app.plan == PLAN_IDLE) {
+        app.skip = !app.skip;
+        app.paused = 0;
+        if (!app.skip)
+            slow_to(SLOW_WARP);
     } else if (key == ' ') {
         app.paused = !app.paused;
     } else if (key == '.') {
@@ -507,8 +672,33 @@ static double now(void)
     return t.tv_sec + t.tv_nsec / 1e9;
 }
 
-int main(void)
+static void usage(FILE *f)
 {
+    fputs("usage: apogee [--help | --version]\n"
+          "\n"
+          "A terminal mission control game. Run it with no arguments, pick a\n"
+          "mission in the briefing and press n to plot your first burn.\n"
+          "\n"
+          "  -h, --help     this help\n"
+          "  --version      print the version and exit\n"
+          "\n"
+          "apogee " VERSION " by Luke Brooks. MIT License.\n", f);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1) {
+        if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
+            usage(stdout);
+            return 0;
+        }
+        if (argc == 2 && !strcmp(argv[1], "--version")) {
+            puts("apogee " VERSION);
+            return 0;
+        }
+        usage(stderr);
+        return 2;
+    }
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
         fputs("apogee needs a terminal.\n", stderr);
         return 1;
@@ -528,6 +718,7 @@ int main(void)
 
     /* Start on the briefing, over a mission ready to go. */
     app.menu.on[OPT_DAMAGE] = 1;
+    campaign_load(&app.camp, save_path());
     restart();
     app.started = 0;
     app.modal = 1;

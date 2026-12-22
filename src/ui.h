@@ -3,6 +3,7 @@
 #define UI_H
 
 #include "body.h"
+#include "extras.h"
 #include "game.h"
 
 #define PATH_MAX_POINTS 8000
@@ -11,7 +12,10 @@
 
 enum { VIEW_EARTH, VIEW_SYSTEM, VIEW_MOON, VIEWS };
 enum { PLAN_IDLE, PLAN_DRAFT, PLAN_POLL };
-#define MENU_ROWS (OPTIONS + 2)     /* mission, launch, mechanics */
+/* Menu rows: campaign, mission, launch, mechanics, then the campaign shop. */
+enum { ROW_CAMPAIGN, ROW_MISSION, ROW_LAUNCH, ROW_OPTIONS };
+#define ROW_SHOP (ROW_OPTIONS + OPTIONS)
+#define SHOP_ROWS (UPGRADES + 2)    /* upgrades, repair, start over */
 
 typedef struct {
     double t[PATH_MAX_POINTS], x[PATH_MAX_POINTS], y[PATH_MAX_POINTS];
@@ -41,6 +45,11 @@ typedef struct {
     int modal, cursor, started;
     double fold_at;             /* when a fold command arrives, or 0 */
     int score;
+    Events ev;
+    Campaign camp;
+    int skip;                   /* warping to the next event */
+    int bonus;                  /* score from targets */
+    double miss[2];             /* predicted miss: debris, tank; km */
 } App;
 
 void ui_draw(const App *a, int cols, int rows);

@@ -7,6 +7,7 @@ past the Moon: real distances and gravity, and a probe built from springs that
 bends when you fire the engine and breaks if you push it too hard.
 
     make && ./apogee
+    ./apogee --help      # or --version
     make test
 
 Plain C, no libraries beyond libm. Needs a 90x30 or larger terminal with
@@ -35,6 +36,12 @@ each mechanic on or off. Changing anything restarts the flight.
 | Far-side blackout | no commands or telemetry behind the Moon |
 | Failures | after the first burn: a stuck thruster, a leak or a cracked boom |
 | Battery power | stowed or lost arrays drain a two hour battery |
+| Events | debris to dodge and solar storms to fold the arrays for |
+| Bonus targets | catch a drifting tank, skim under 200 km, photograph the far side |
+
+**Campaign** (off by default) flies the five missions in order with one probe.
+Damage carries over, a little unused fuel comes with you, and your score buys
+repairs and upgrades. Progress is saved in `~/.apogee_campaign`.
 
 The score counts fuel left, structure intact and mechanics switched on. The
 goal of each mission also shows at the top of the screen.
@@ -66,6 +73,7 @@ You may overrule any of them.
 | `↑` `↓` / `w` `s` / `W` `S` / `[` `]` | change delta-v by 1 / 10 / 100 / 0.1 m/s |
 | `f` | fold or deploy the solar arrays |
 | `o` | missions and mechanics |
+| `j` | skip ahead to the next event |
 | `m` | prograde, retrograde, radial out, radial in |
 | `t` | throttle 25, 50, 75, 100% |
 | `Enter` / `Esc` | poll and commit / go back |

@@ -28,6 +28,8 @@ typedef struct {
 } Body;
 
 void body_init(Body *b);
+/* Break one spring. */
+void body_snap(Body *b, int spring);
 /* Make nothing breakable. */
 void body_toughen(Body *b);
 /* Run for dt seconds with thrust and drag, both in m/s^2. */

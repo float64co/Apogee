@@ -195,6 +195,12 @@ static void substep(Body *b, double thrust, double drag)
         find_attached(b);
 }
 
+void body_snap(Body *b, int spring)
+{
+    b->s[spring].broken = 1;
+    find_attached(b);
+}
+
 void body_toughen(Body *b)
 {
     for (int i = 0; i < b->ns; i++)

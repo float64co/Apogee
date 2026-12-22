@@ -2,11 +2,11 @@ CC ?= cc
 CFLAGS ?= -O2 -Wall -Wextra -std=c11
 CPPFLAGS += -D_DEFAULT_SOURCE -Isrc
 
-apogee: src/main.c src/ui.c src/sim.c src/body.c src/game.c src/sim.h src/body.h src/game.h src/ui.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ src/main.c src/ui.c src/sim.c src/game.c src/body.c -lm
+apogee: src/main.c src/ui.c src/sim.c src/body.c src/game.c src/extras.c src/extras.h src/sim.h src/body.h src/game.h src/ui.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ src/main.c src/ui.c src/sim.c src/game.c src/extras.c src/body.c -lm
 
-test_apogee: tests/test.c src/sim.c src/game.c src/body.c src/sim.h src/body.h src/game.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/test.c src/sim.c src/game.c src/body.c -lm
+test_apogee: tests/test.c src/sim.c src/game.c src/extras.c src/extras.h src/body.c src/sim.h src/body.h src/game.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ tests/test.c src/sim.c src/game.c src/extras.c src/body.c -lm
 
 test: test_apogee
 	./test_apogee

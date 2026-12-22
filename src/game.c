@@ -9,6 +9,8 @@ const Label option_labels[OPTIONS] = {
     { "Far-side blackout", "No commands or telemetry behind the Moon." },
     { "Failures", "A stuck thruster, a leak or a cracked boom." },
     { "Battery power", "Stowed or lost arrays drain a 2 hour battery." },
+    { "Events", "Debris to dodge and solar storms to sit out." },
+    { "Bonus targets", "A drifting tank, a low skim, a far-side photo." },
 };
 
 const Label mission_labels[MISSIONS] = {
@@ -65,7 +67,7 @@ static double normal(Gremlins *g)
 void gremlins_init(Gremlins *g, unsigned long long seed)
 {
     *g = (Gremlins){ .rng = seed * 2654435761ULL + 1, .tracked_at = -1e9,
-                     .battery = 1, .first_burn = -1 };
+                     .battery = 1, .first_burn = -1, .sharpness = 1 };
     for (int i = 0; i < 8; i++)
         random_unit(g);
 }
@@ -142,7 +144,7 @@ static double firmness(const Gremlins *g, double t)
 
 double tracking_sigma(const Gremlins *g, double t)
 {
-    return 3 * firmness(g, t);
+    return 3 * firmness(g, t) * g->sharpness;
 }
 
 int gremlins_step(const Setup *s, Gremlins *g, Flight *f, double dt, int arrays)
@@ -173,7 +175,7 @@ Flight ground_estimate(const Setup *s, const Gremlins *g, const Flight *f)
     for (int i = 0; i < e.nburn; i++)
         e.burns[i].err = e.burns[i].skew = 0;
     if (s->on[OPT_TRACKING]) {
-        double k = firmness(g, f->t);
+        double k = firmness(g, f->t) * g->sharpness;
         e.x += g->track[0] * k;
         e.y += g->track[1] * k;
         e.vx += g->track[2] * k;

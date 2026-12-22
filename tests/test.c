@@ -2,6 +2,7 @@
 #include <math.h>
 #include <stdio.h>
 #include "body.h"
+#include "extras.h"
 #include "game.h"
 
 static int failed;
@@ -162,6 +163,84 @@ static void straight_up(void)
     CHECK(mission_result(&f, &(Gremlins){0}) == 1);
 }
 
+static void extras(void)
+{
+    Flight f;
+    Gremlins g;
+    Events e;
+    mission_setup(&f, FLYBY);
+    gremlins_init(&g, 3);
+    events_init(&e, 1, FLYBY);
+    CHECK(e.m[SKIM].state == MARK_LIVE);
+    events_schedule(&e, &g, 0, 1, 1);
+    CHECK(e.m[DEBRIS].state == MARK_WAITING && e.m[TANK].state == MARK_WAITING);
+
+    /* Announce the debris, then either sit still or burn out of the way. */
+    e.m[TANK].state = e.m[STORM].state = MARK_OFF;
+    flight_add_burn(&f, (Burn){ .t = 3300, .dv = 3150, .throttle = 0.5 });
+    fly(&f, e.m[DEBRIS].t_warn);
+    CHECK(events_step(&e, &f, &f, 0) == DEBRIS);
+    CHECK(events_miss(&e.m[DEBRIS], &f) < 1);
+    Flight dodge = f;
+    flight_add_burn(&dodge, (Burn){ .t = f.t + 60, .mode = RADIAL_OUT, .dv = 30, .throttle = 0.25 });
+    CHECK(events_miss(&e.m[DEBRIS], &dodge) > DEBRIS_RADIUS);
+    Events again = e;
+    while (f.t < e.m[DEBRIS].t - 1e-6) {
+        double before = f.t;
+        flight_step(&f, events_clip(&e, f.t, 900));
+        events_step(&e, &f, &f, f.t - before);
+    }
+    CHECK(e.m[DEBRIS].state == MARK_HIT);
+    while (dodge.t < again.m[DEBRIS].t - 1e-6) {
+        flight_step(&dodge, events_clip(&again, dodge.t, 900));
+        events_step(&again, &dodge, &dodge, 0);
+    }
+    CHECK(again.m[DEBRIS].state == MARK_MISSED);
+
+    /* A storm only hurts deployed arrays. */
+    mission_setup(&f, FLYBY);
+    events_init(&e, 0, FLYBY);
+    e.m[STORM] = (Mark){ .state = MARK_LIVE, .t = 0 };
+    f.t = 100;
+    events_step(&e, &f, &f, 100);
+    CHECK(e.exposed == 100);
+    f.folded = 1;
+    events_step(&e, &f, &f, 100);
+    CHECK(e.exposed == 100);
+
+    mission_setup(&f, FLYBY);
+    gremlins_init(&g, 1);
+    CHECK(!mission_hopeless(&f, &g));
+    f.dv_left = 0;              /* dry, in low orbit */
+    CHECK(mission_hopeless(&f, &g));
+}
+
+static void campaign(void)
+{
+    Campaign c = {0}, back = {0};
+    Flight f;
+    Body b;
+    mission_setup(&f, campaign_mission(&c));
+    body_init(&b);
+    CHECK(!campaign_buy(&c, UP_TANK));
+    body_snap(&b, b.ns - 1);
+    campaign_won(&c, &f, &b, 2500);
+    CHECK(c.stage == 1 && c.credits == 2500 && c.bonus_dv == 200);
+    CHECK(campaign_damage(&c) == 1 && campaign_mission(&c) == FREE_RETURN);
+    CHECK(campaign_buy(&c, UP_TANK) && c.credits == 500);
+
+    const char *path = "test_campaign.tmp";
+    CHECK(campaign_save(&c, path) && campaign_load(&back, path));
+    CHECK(back.stage == 1 && back.have[UP_TANK] && campaign_damage(&back) == 1);
+    remove(path);
+
+    mission_setup(&f, FREE_RETURN);
+    body_init(&b);
+    campaign_apply(&back, &f, &b);
+    CHECK(f.dv_left == DV_BUDGET + 450 && b.s[b.ns - 1].broken);
+    CHECK(!campaign_repair(&back));
+}
+
 static double burn_peak(double throttle, Body *b)
 {
     double peak = 0;
@@ -210,6 +289,8 @@ int main(void)
     mechanics();
     blackout_and_failures();
     straight_up();
+    extras();
+    campaign();
 
     puts(failed ? "tests failed" : "all tests passed");
     return failed;

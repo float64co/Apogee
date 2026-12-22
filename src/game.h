@@ -12,6 +12,8 @@ enum {
     OPT_BLACKOUT,   /* no contact behind the Moon */
     OPT_FAILURES,   /* something breaks on the way */
     OPT_POWER,      /* folded or lost arrays run down the battery */
+    OPT_EVENTS,     /* debris and solar storms */
+    OPT_TARGETS,    /* extra things worth chasing */
     OPTIONS
 };
 
@@ -30,6 +32,7 @@ typedef struct {
     int on[OPTIONS];
     int mission;
     int direct;             /* launch straight up, not from a parking orbit */
+    int campaign;           /* fly the missions in order with one probe */
 } Setup;
 
 typedef struct {
@@ -40,6 +43,7 @@ typedef struct {
     int fault;              /* which failure has happened */
     double leak_until;
     double battery;         /* 0..1 */
+    double sharpness;       /* tracking error multiplier */
     double first_burn;      /* m/s used by the first burn, or -1 */
 } Gremlins;
 
