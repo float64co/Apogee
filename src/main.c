@@ -494,8 +494,101 @@ static void new_draft(void)
     }
 }
 
+static void handle(int key);
+static Setup before_lessons;    /* the player's choices, to hand back */
+
+static void begin_lesson(int n)
+{
+    app.lesson = n;
+    app.typed = app.ready = 0;
+    app.paused = app.plan != PLAN_IDLE || lessons[n - 1].until == UNTIL_TYPED;
+}
+
+static void start_tutorial(void)
+{
+    before_lessons = app.menu;
+    app.menu = (Setup){ .mission = FLYBY };
+    app.menu.on[OPT_DAMAGE] = 1;
+    restart();
+    app.paused = 1;
+    begin_lesson(1);
+}
+
+/* Put the player's own setup back; fly says whether to hand over the desk. */
+static void end_tutorial(int fly)
+{
+    app.menu = before_lessons;
+    if (fly) {      /* a fresh flyby, theirs to fly */
+        app.menu = (Setup){ .mission = FLYBY };
+        app.menu.on[OPT_DAMAGE] = 1;
+    }
+    restart();
+    app.menu = fly ? app.setup : before_lessons;
+    app.modal = !fly;
+}
+
+static int lesson_done(int until)
+{
+    const Flight *f = &app.f;
+    switch (until) {
+    case UNTIL_FLEXING: return burning(f) && f->burns[0].done > 800;
+    case UNTIL_CUTOFF: return !f->nburn && app.g.first_burn >= 0;
+    case UNTIL_MOON: return moon_alt(f) + MOON_R < MOON_SOI;
+    case UNTIL_PASS: return moon_alt(f) < 6000;
+    case UNTIL_WON: return app.over != 0;
+    }
+    return 1;
+}
+
+/* Type the lesson's keys, then wait for what it promised. */
+static void run_tutorial(double t)
+{
+    static double next_key;
+    if (!app.lesson || app.ready)
+        return;
+    const Lesson *l = &lessons[app.lesson - 1];
+    if (l->keys[app.typed]) {
+        if (t < next_key)
+            return;
+        next_key = t + (app.typed ? 0.35 : 1.5);    /* time to read first */
+        int key = (unsigned char)l->keys[app.typed++];
+        handle(key);
+        if (key == '\r' && app.plan == PLAN_IDLE)
+            app.warp = SLOW_WARP;
+        return;
+    }
+    if (lesson_done(l->until)) {
+        app.ready = 1;
+        app.skip = 0;
+        app.warp = SLOW_WARP;
+        if (l->until != UNTIL_TYPED)
+            app.paused = 1;
+        predict();
+    } else if (!app.skip && !burning(&app.f) && l->until != UNTIL_CUTOFF) {
+        handle('j');        /* something else interrupted: carry on */
+    }
+}
+
+static void tutorial_key(int key)
+{
+    if (key == 'q') {
+        stop = 1;
+    } else if (key == 27) {
+        end_tutorial(0);
+    } else if ((key == '\r' || key == '\n' || key == ' ') && app.ready) {
+        if (app.lesson == lesson_count)
+            end_tutorial(1);
+        else
+            begin_lesson(app.lesson + 1);
+    }
+}
+
 static void menu_key(int key)
 {
+    if (key == 't') {
+        start_tutorial();
+        return;
+    }
     Setup *m = &app.menu;
     int step = key == K_LEFT ? -1 : 1;
     int rows = ROW_SHOP + (m->campaign ? SHOP_ROWS : 0);
@@ -636,6 +729,14 @@ static void handle(int key)
     }
 }
 
+static void press(int key)
+{
+    if (app.lesson)
+        tutorial_key(key);
+    else
+        handle(key);
+}
+
 static void read_keys(void)
 {
     unsigned char buf[256];
@@ -645,9 +746,9 @@ static void read_keys(void)
             int c = buf[i + 2];
             i += 2;
             if (c >= 'A' && c <= 'D')
-                handle(c == 'A' ? K_UP : c == 'B' ? K_DOWN : c == 'C' ? K_RIGHT : K_LEFT);
+                press(c == 'A' ? K_UP : c == 'B' ? K_DOWN : c == 'C' ? K_RIGHT : K_LEFT);
         } else {
-            handle(buf[i]);
+            press(buf[i]);
         }
     }
 }
@@ -735,6 +836,7 @@ int main(int argc, char **argv)
             continue;
         last = t;
         tick(fmin(dt, 0.1));
+        run_tutorial(t);
         if (!app.paused && !app.modal && !app.over && t - predicted > 0.5) {
             predict();
             predicted = t;

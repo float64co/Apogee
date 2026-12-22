@@ -159,6 +159,13 @@ static void straight_up(void)
         flight_step(&f, 900);
     CHECK(f.dv_left == DV_BUDGET && f.nburn == 0);
     CHECK(fabs(atan2(f.y, f.x) - aim) < 1e-9);
+    /* Climbing straight out, only LEFT and RIGHT push sideways. */
+    for (int mode = 0; mode < MODES; mode++) {
+        double ux, uy;
+        thrust_dir(&f, mode, &ux, &uy);
+        double across = fabs(ux * sin(aim) - uy * cos(aim));
+        CHECK(mode == LEFT || mode == RIGHT ? across > 0.99 : across < 0.01);
+    }
     fly(&f, 10 * 86400);
     CHECK(mission_result(&f, &(Gremlins){0}) == 1);
 }

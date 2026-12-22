@@ -19,7 +19,9 @@
 #define FLYBY_LOW 100.0
 #define FLYBY_HIGH 5000.0
 
-enum { PROGRADE, RETROGRADE, RADIAL_OUT, RADIAL_IN, MODES };
+/* LEFT and RIGHT are square to the direction of travel: far from the Earth
+ * that is nearly radial, so these are the only way to steer sideways. */
+enum { PROGRADE, RETROGRADE, RADIAL_OUT, RADIAL_IN, LEFT, RIGHT, MODES };
 /* A booster shot straight up from the pad: not one of the engine's modes. */
 #define LAUNCH MODES
 #define LAUNCH_ALT 300.0        /* km: where the booster lets go */

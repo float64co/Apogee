@@ -1,7 +1,7 @@
 #include <math.h>
 #include "sim.h"
 
-const char *mode_names[MODES + 1] = { "PROGRADE", "RETROGRADE", "RADIAL OUT", "RADIAL IN", "LAUNCH" };
+const char *mode_names[MODES + 1] = { "PROGRADE", "RETROGRADE", "RADIAL OUT", "RADIAL IN", "LEFT", "RIGHT", "LAUNCH" };
 
 #define DRAG_AREA 0.04          /* Cd * A / m, m^2 per kg */
 #define DRAG_AREA_FOLDED 0.015
@@ -89,6 +89,10 @@ void thrust_dir(const Flight *f, int mode, double *ux, double *uy)
         double n = hypot(vx, vy), s = mode == PROGRADE ? 1 : -1;
         *ux = s * vx / n;
         *uy = s * vy / n;
+    } else if (mode == LEFT || mode == RIGHT) {
+        double n = hypot(vx, vy), s = mode == LEFT ? 1 : -1;
+        *ux = -s * vy / n;
+        *uy = s * vx / n;
     } else {
         double n = hypot(rx, ry), s = mode == RADIAL_OUT ? 1 : -1;
         *ux = s * rx / n;

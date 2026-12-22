@@ -16,6 +16,9 @@ braille characters. It uses 24-bit colour where the terminal advertises it and
 
 ## Missions and mechanics
 
+**New here?** Press `t` on the briefing to watch a whole flyby, one step at a
+time.
+
 The game opens on a briefing; `o` brings it back. Pick a mission and switch
 each mechanic on or off. Changing anything restarts the flight.
 
@@ -74,7 +77,7 @@ You may overrule any of them.
 | `f` | fold or deploy the solar arrays |
 | `o` | missions and mechanics |
 | `j` | skip ahead to the next event |
-| `m` | prograde, retrograde, radial out, radial in |
+| `m` | prograde, retrograde, radial out, radial in, left, right |
 | `t` | throttle 25, 50, 75, 100% |
 | `Enter` / `Esc` | poll and commit / go back |
 | `x` | scrub the last burn in the plan |

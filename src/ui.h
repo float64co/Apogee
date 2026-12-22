@@ -5,6 +5,7 @@
 #include "body.h"
 #include "extras.h"
 #include "game.h"
+#include "tutorial.h"
 
 #define PATH_MAX_POINTS 8000
 #define LOG_LINES 32
@@ -50,6 +51,8 @@ typedef struct {
     int skip;                   /* warping to the next event */
     int bonus;                  /* score from targets */
     double miss[2];             /* predicted miss: debris, tank; km */
+    int lesson;                 /* tutorial step, from 1; 0 when not running */
+    int typed, ready;           /* keys typed so far; waiting for Enter */
 } App;
 
 void ui_draw(const App *a, int cols, int rows);

@@ -41,21 +41,25 @@ static void text(int x, int y, unsigned fg, int max, const char *fmt, ...)
         put(x + i, y, (unsigned char)buf[i], fg);
 }
 
+static Rect spotlight;          /* the panel the tutorial is pointing at */
+
 static void panel(Rect r, const char *title)
 {
+    unsigned edge = r.x == spotlight.x && r.y == spotlight.y && r.w == spotlight.w
+                  ? AMBER : DIM;
     for (int i = 1; i < r.w - 1; i++) {
-        put(r.x + i, r.y, 0x2500, DIM);
-        put(r.x + i, r.y + r.h - 1, 0x2500, DIM);
+        put(r.x + i, r.y, 0x2500, edge);
+        put(r.x + i, r.y + r.h - 1, 0x2500, edge);
     }
     for (int j = 1; j < r.h - 1; j++) {
-        put(r.x, r.y + j, 0x2502, DIM);
-        put(r.x + r.w - 1, r.y + j, 0x2502, DIM);
+        put(r.x, r.y + j, 0x2502, edge);
+        put(r.x + r.w - 1, r.y + j, 0x2502, edge);
     }
-    put(r.x, r.y, 0x250c, DIM);
-    put(r.x + r.w - 1, r.y, 0x2510, DIM);
-    put(r.x, r.y + r.h - 1, 0x2514, DIM);
-    put(r.x + r.w - 1, r.y + r.h - 1, 0x2518, DIM);
-    text(r.x + 2, r.y, BLUE, r.w - 4, " %s ", title);
+    put(r.x, r.y, 0x250c, edge);
+    put(r.x + r.w - 1, r.y, 0x2510, edge);
+    put(r.x, r.y + r.h - 1, 0x2514, edge);
+    put(r.x + r.w - 1, r.y + r.h - 1, 0x2518, edge);
+    text(r.x + 2, r.y, edge == AMBER ? AMBER : BLUE, r.w - 4, edge == AMBER ? " >> %s << " : " %s ", title);
 }
 
 /* A braille dot; (px, py) count dots from the rect's inner top left. */
@@ -152,7 +156,10 @@ static void draw_plot(const App *a, Rect r)
     if (a->view == VIEW_SYSTEM && p->moon_alt < MOON_SOI) {
         double ax, ay;
         moon_pos(f, p->moon_t, &ax, &ay);
-        circle(r, SX(ax), SY(ay), fmax(MOON_R * k, 2.5), GREEN, 2);
+        circle(r, SX(ax), SY(ay), fmax(MOON_R * k, 4), GREEN, 0);
+        int gx = (int)lround(SX(ax)), gy = (int)lround(SY(ay));
+        if (gx >= 0 && gy >= 0 && gx < pw && gy < ph)
+            put(r.x + 1 + gx / 2, r.y + 1 + gy / 4, '+', GREEN);
     }
 
     Flight e = ground_estimate(&a->setup, &a->g, f);
@@ -522,6 +529,27 @@ static char *colour(char *p, int layer, unsigned c, int full)
     return p + sprintf(p, "\033[%d;5;%dm", layer, to256(c));
 }
 
+static void draw_lesson(const App *a, Rect r)
+{
+    const Lesson *l = &lessons[a->lesson - 1];
+    char title[48];
+    snprintf(title, sizeof title, "INSTRUCTOR %d/%d", a->lesson, lesson_count);
+    panel(r, title);
+    int x = r.x + 2, y = r.y + 1, w = r.w - 4;
+    for (const char *t = l->text; *t;) {
+        int n = (int)strcspn(t, "\n");
+        text(x, y++, WHITE, w, "%.*s", n, t);
+        t += n + (t[n] == '\n');
+    }
+    if (*l->label)
+        text(x, r.y + r.h - 3, AMBER, w, "%s %s", a->typed < (int)strlen(l->keys)
+             ? "PRESSING:" : "YOU'D PRESS:", l->label);
+    text(x, r.y + r.h - 2, a->ready ? GREEN : DIM, w, "%s",
+         !a->ready ? "watch...            Esc leaves"
+         : a->lesson == lesson_count ? "Enter: take the controls"
+                                     : "Enter: next step    Esc leaves");
+}
+
 static void flush_screen(void)
 {
     static char out[MAX_ROWS * MAX_COLS * 24];
@@ -607,9 +635,10 @@ static void draw_modal(const App *a)
     text(x, y++, TEXT, w, "up/down select   space toggle or buy   left/right change");
     int changed = !a->started || (a->over > 0 && a->setup.campaign)
                   || memcmp(m, &a->setup, sizeof *m);
-    text(x, y++, changed ? AMBER : TEXT, w, "%s",
+    text(x, y, changed ? AMBER : TEXT, 40, "%s",
          !a->started ? "Enter  begin" : changed ? "Enter  fly these   Esc  discard"
                                                 : "Enter  resume");
+    text(x + 44, y++, GREEN, w - 44, "t  watch a tutorial flight");
 #undef ROW
 #undef MARK
 }
@@ -637,17 +666,27 @@ void ui_draw(const App *a, int cols, int rows)
     text(45, 0, a->paused ? AMBER : TEXT, W, a->paused ? "HOLD" : "WARP %dx", warps[a->warp]);
     const char *goal = mission_goal[a->f.mission];
     int gx = W - (int)strlen(goal) - 2;
-    text(gx > 58 ? gx : 58, 0, DIM, W, "%s", goal);
+    text(gx > 58 ? gx : 58, 0, a->lesson && lessons[a->lesson - 1].look == LOOK_HEADER
+         ? AMBER : DIM, W, "%s", goal);
 
     int side = 40, bottom = 10, main_h = H - 1 - bottom;
     int veh_h = main_h - 15;
     if (veh_h > 16)
         veh_h = 16;
+    int look = a->lesson ? lessons[a->lesson - 1].look : LOOK_NONE;
+    spotlight = look == LOOK_PLOT ? (Rect){ 0, 1, W - side, main_h }
+              : look == LOOK_VEHICLE ? (Rect){ W - side, 1, side, veh_h }
+              : look == LOOK_TELEMETRY ? (Rect){ W - side, 1 + veh_h, side, main_h - veh_h }
+              : look == LOOK_PLAN ? (Rect){ 0, H - bottom, W / 2, bottom }
+              : (Rect){ -1, -1, 0, 0 };
     draw_plot(a, (Rect){ 0, 1, W - side, main_h });
     draw_vehicle(a, (Rect){ W - side, 1, side, veh_h });
     draw_telemetry(a, (Rect){ W - side, 1 + veh_h, side, main_h - veh_h });
     draw_plan(a, (Rect){ 0, H - bottom, W / 2, bottom });
-    draw_log(a, (Rect){ W / 2, H - bottom, W - W / 2, bottom });
+    if (a->lesson)
+        draw_lesson(a, (Rect){ W / 2, H - bottom, W - W / 2, bottom });
+    else
+        draw_log(a, (Rect){ W / 2, H - bottom, W - W / 2, bottom });
     if (a->modal)
         draw_modal(a);
     flush_screen();
