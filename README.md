@@ -1,5 +1,7 @@
 # APOGEE
 
+![APOGEE in the cislunar view, coasting to the Moon](screenshot.png)
+
 A terminal mission control game. Fly a floppy spacecraft from low Earth orbit
 past the Moon: real distances and gravity, and a probe built from springs that
 bends when you fire the engine and breaks if you push it too hard.
@@ -11,14 +13,41 @@ Plain C, no libraries beyond libm. Needs a 90x30 or larger terminal with
 braille characters. It uses 24-bit colour where the terminal advertises it and
 256 colours otherwise, including under GNU screen.
 
-## The mission
+## Missions and mechanics
 
-Pass 100 to 5000 km above the Moon with the high gain antenna still attached,
-then leave its sphere of influence.
+The game opens on a briefing; `o` brings it back. Pick a mission and switch
+each mechanic on or off. Changing anything restarts the flight.
+
+| Mission | Goal |
+|---------|------|
+| Lunar flyby | pass 100 to 5000 km above the Moon |
+| Free return | visit the Moon, then enter Earth's air with a perigee of 0 to 110 km, using at most 100 m/s after the first burn |
+| Lunar capture | orbit the Moon: perilune over 50 km, apolune under 20000 km |
+| Grand slingshot | escape the Earth-Moon system on 3180 m/s |
+| Aerobrake | bring a 100000 km apogee under 10000 km, perigee over 130 km, on 150 m/s |
+
+| Mechanic | Effect |
+|----------|--------|
+| Structural damage | booms snap, and more than 45 m/s2 of air load breaks the probe up (on by default) |
+| Imperfect engine | each burn is a little off in strength and direction |
+| Tracking noise | predictions start rough after a burn and firm up |
+| Signal delay | commands take time to arrive; exaggerated to about 21 minutes at the Moon |
+| Far-side blackout | no commands or telemetry behind the Moon |
+| Failures | after the first burn: a stuck thruster, a leak or a cracked boom |
+| Battery power | stowed or lost arrays drain a two hour battery |
+
+The score counts fuel left, structure intact and mechanics switched on. The
+goal of each mission also shows at the top of the screen.
+
+The briefing also sets how you launch. From the parking orbit you are already
+moving fast sideways, so paths curve round the Earth. **Straight up** starts you
+on the pad instead: aim a heading, pick a speed, and a booster flies you out in
+a near straight line without touching the probe's fuel. The Moon moves while you
+travel, so aim ahead of it.
 
 Press `n` to plot a burn. The clock holds while you do, and the amber path and
-the telemetry show where it would take you. Watch `MOON CLOSEST`: it turns
-green when the pass is good. `Enter` polls the room, and `Enter` again commits.
+the telemetry show where it would take you. `Enter` polls the room, and `Enter`
+again commits.
 
 | Station | Checks |
 |---------|--------|
@@ -34,7 +63,9 @@ You may overrule any of them.
 |-----|--------|
 | `n` | plot a new burn |
 | `←` `→` / `a` `d` / `A` `D` | move ignition by 10 s / 1 min / 10 min |
-| `↑` `↓` / `w` `s` / `W` `S` | change delta-v by 1 / 10 / 100 m/s |
+| `↑` `↓` / `w` `s` / `W` `S` / `[` `]` | change delta-v by 1 / 10 / 100 / 0.1 m/s |
+| `f` | fold or deploy the solar arrays |
+| `o` | missions and mechanics |
 | `m` | prograde, retrograde, radial out, radial in |
 | `t` | throttle 25, 50, 75, 100% |
 | `Enter` / `Esc` | poll and commit / go back |

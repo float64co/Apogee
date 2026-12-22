@@ -98,6 +98,11 @@ void format_met(char *out, int size, double t)
     snprintf(out, size, "T+%ld:%02ld:%02ld:%02ld", s / 86400, s / 3600 % 24, s / 60 % 60, s % 60);
 }
 
+static int blacked_out(const App *a)
+{
+    return a->setup.on[OPT_BLACKOUT] && occulted(&a->f);
+}
+
 static void draw_plot(const App *a, Rect r)
 {
     static const char *names[VIEWS] = { "EARTH", "CISLUNAR", "MOON" };
@@ -150,10 +155,11 @@ static void draw_plot(const App *a, Rect r)
         circle(r, SX(ax), SY(ay), fmax(MOON_R * k, 2.5), GREEN, 2);
     }
 
-    double px = SX(f->x), py = SY(f->y);
+    Flight e = ground_estimate(&a->setup, &a->g, f);
+    double px = SX(e.x), py = SY(e.y);
     int col = r.x + 1 + (int)lround(px) / 2, row = r.y + 1 + (int)lround(py) / 4;
     if (px >= 0 && py >= 0 && px < pw && py < ph)
-        put(col, row, '@', WHITE);
+        put(col, row, blacked_out(a) ? '?' : '@', WHITE);
     text(r.x + 2, r.y + r.h - 2, DIM, r.w - 4, "scale %.0f km", span);
 #undef SX
 #undef SY
@@ -167,6 +173,10 @@ static unsigned strain_colour(double s)
 static void draw_vehicle(const App *a, Rect r)
 {
     panel(r, "VEHICLE");
+    if (blacked_out(a)) {
+        text(r.x + 2, r.y + 1, AMBER, r.w - 4, "NO SIGNAL");
+        return;
+    }
     const Body *b = &a->body;
     int pw = (r.w - 2) * 2, ph = (r.h - 2) * 4;
     double k = fmin(pw / 21.0, ph / 12.0);
@@ -177,10 +187,22 @@ static void draw_vehicle(const App *a, Rect r)
         const Spring *s = &b->s[i];
         if (s->broken)
             continue;
-        const Node *p = &b->n[s->a], *q = &b->n[s->b];
+        Node pn = b->n[s->a], qn = b->n[s->b];
+        const Node *p = &pn, *q = &qn;
         double load = fabs(hypot(q->x - p->x, q->y - p->y) / s->rest - 1) / s->limit;
         unsigned c = load < 0.3 ? (p->part == PANEL_L || p->part == PANEL_R ? BLUE : TEXT)
                                 : strain_colour(load);
+        /* Stowed arrays are drawn concertinaed against the bus. */
+        if (b->folded && b->attached[s->a] && b->attached[s->b]) {
+            for (int k2 = 0; k2 < 2; k2++) {
+                Node *n = k2 ? &qn : &pn;
+                if (n->part == PANEL_L || n->part == PANEL_R)
+                    n->y = (n->y > 0 ? 1 : -1) * (1 + (fabs(n->y) - 1) * 0.12);
+            }
+            c = DIM;
+            if (p->part != PANEL_L && p->part != PANEL_R && q->part != PANEL_L && q->part != PANEL_R)
+                c = TEXT;
+        }
         line(r, VX(*p), VY(*p), VX(*q), VY(*q), c, 0);
     }
     if (burning(&a->f)) {
@@ -197,44 +219,117 @@ static void draw_telemetry(const App *a, Rect r)
     panel(r, "TELEMETRY");
     const Flight *f = &a->f;
     int x = r.x + 2, y = r.y + 1, w = r.w - 4;
+    Flight e = ground_estimate(&a->setup, &a->g, f);
     double mx, my;
-    moon_pos(f, f->t, &mx, &my);
-    int near_moon = hypot(f->x - mx, f->y - my) < MOON_SOI;
-    double g = (burning(f) ? f->burns[0].throttle * ACCEL_MAX : 0) + drag_accel(f);
+    moon_pos(&e, e.t, &mx, &my);
+    int near_moon = hypot(e.x - mx, e.y - my) < MOON_SOI;
 
-    text(x, y++, TEXT, w, "ALT  %-9s %12.0f km", near_moon ? "(MOON)" : "(EARTH)",
-         near_moon ? moon_alt(f) : earth_alt(f));
-    text(x, y++, TEXT, w, "VEL            %12.3f km/s", hypot(f->vx, f->vy));
-    text(x, y++, f->dv_left < 500 ? AMBER : TEXT, w, "DV REMAINING   %12.0f m/s", f->dv_left);
-    text(x, y++, TEXT, w, "LOAD           %12.1f m/s2", g);
-    static const struct { const char *name; int part; } parts[] = {
-        { "ARRAY PORT", PANEL_L }, { "ARRAY STBD", PANEL_R }, { "HIGH GAIN", DISH },
-    };
-    for (int i = 0; i < 3; i++) {
-        if (!body_has(&a->body, parts[i].part)) {
-            text(x, y++, RED, w, "%-14s         LOST", parts[i].name);
-            continue;
+    if (blacked_out(a)) {
+        text(x, y++, AMBER, w, "LOSS OF SIGNAL");
+        text(x, y++, DIM, w, "The Moon is in the way.");
+        y += 3;
+    } else {
+        double g = (burning(f) ? fmin(f->burns[0].throttle, f->cap) * ACCEL_MAX : 0) + drag_accel(f);
+        text(x, y++, TEXT, w, "ALT  %-9s %12.0f km", near_moon ? "(MOON)" : "(EARTH)",
+             near_moon ? moon_alt(&e) : earth_alt(&e));
+        text(x, y++, TEXT, w, "VEL            %12.3f km/s", hypot(e.vx, e.vy));
+        text(x, y++, f->dv_left < 0.1 * f->budget ? AMBER : TEXT, w,
+             "DV REMAINING   %12.0f m/s", f->dv_left);
+        text(x, y++, TEXT, w, "LOAD           %12.1f m/s2", g);
+        static const struct { const char *name; int part; } parts[] = {
+            { "PORT", PANEL_L }, { "STBD", PANEL_R }, { "DISH", DISH },
+        };
+        int cx = x;
+        for (int i = 0; i < 3; i++) {
+            double s = body_strain(&a->body, parts[i].part);
+            if (!body_has(&a->body, parts[i].part))
+                text(cx, y, RED, 12, "%s LOST", parts[i].name);
+            else if (i < 2 && f->folded)
+                text(cx, y, DIM, 12, "%s STOWED", parts[i].name);
+            else if (s >= 1)
+                text(cx, y, AMBER, 12, "%s BENT", parts[i].name);
+            else
+                text(cx, y, strain_colour(s), 12, "%s %3.0f%%", parts[i].name, s * 100);
+            cx += 12;
         }
-        double s = body_strain(&a->body, parts[i].part);
-        if (s >= 1)
-            text(x, y++, AMBER, w, "%-14s      DAMAGED", parts[i].name);
-        else
-            text(x, y++, strain_colour(s), w, "%-14s %9.0f %% lim", parts[i].name, s * 100);
+        y++;
     }
-    y++;
+    char extra[96] = "";
+    int len = 0;
+    if (a->setup.on[OPT_POWER])
+        len += snprintf(extra + len, sizeof extra - len, "BATT %.0f%%  ", a->g.battery * 100);
+    if (a->setup.on[OPT_TRACKING])
+        len += snprintf(extra + len, sizeof extra - len, "TRK %.1fm/s  ",
+                        tracking_sigma(&a->g, f->t));
+    if (a->setup.on[OPT_DELAY])
+        len += snprintf(extra + len, sizeof extra - len, "UPLINK %.0fs", uplink_delay(&a->setup, f));
+    text(x, y++, a->setup.on[OPT_POWER] && a->g.battery < 0.3 ? RED : TEXT, w, "%s", extra);
+
     const Path *p = &a->path;
     text(x, y++, DIM, w, a->plan == PLAN_IDLE ? "PREDICTED" : "PREDICTED WITH DRAFT");
-    int good = p->moon_alt >= FLYBY_LOW && p->moon_alt <= FLYBY_HIGH;
-    text(x, y++, good ? GREEN : TEXT, w, "MOON CLOSEST   %12.0f km", p->moon_alt);
+    int good = f->mission == FLYBY ? p->moon_alt >= FLYBY_LOW && p->moon_alt <= FLYBY_HIGH
+                                   : p->moon_alt < 15000 && p->status != HIT_MOON;
     char met[32];
-    format_met(met, sizeof met, p->moon_t);
-    text(x, y++, TEXT, w, "  AT           %15s", met);
-    if (p->status == HIT_EARTH)
+    if (!p->n) {
+        text(x, y++, DIM, w, "awaiting a launch");
+        return;
+    }
+    if (f->mission != AEROBRAKE) {
+        format_met(met, sizeof met, p->moon_t);
+        text(x, y++, good ? GREEN : TEXT, w, "MOON CLOSEST   %12.0f km", p->moon_alt);
+        text(x, y++, TEXT, w, "  AT           %15s", met);
+    }
+    if (p->status == HIT_EARTH && f->mission == AEROBRAKE && p->pass_apo >= 0)
+        text(x, y++, AMBER, w, "DECAYS IN TIME: RAISE PERIGEE");
+    else if (p->status == HIT_EARTH)
         text(x, y++, RED, w, "IMPACT / REENTRY: EARTH");
     else if (p->status == HIT_MOON)
         text(x, y++, RED, w, "IMPACT: MOON");
-    else
-        text(x, y++, p->perigee < ATMOSPHERE ? AMBER : TEXT, w, "EARTH LOWEST   %12.0f km", p->perigee);
+
+    switch (f->mission) {
+    case FLYBY:
+        if (p->status == FLYING)
+            text(x, y++, p->perigee < ATMOSPHERE ? AMBER : TEXT, w,
+                 "EARTH LOWEST   %12.0f km", p->perigee);
+        break;
+    case FREE_RETURN:
+        if (p->entry_peri > -1e8)
+            text(x, y++, p->entry_peri >= 0 && p->entry_peri <= 110 ? GREEN : RED, w,
+                 "ENTRY PERIGEE  %12.0f km", p->entry_peri);
+        else
+            text(x, y++, DIM, w, "ENTRY PERIGEE     no return");
+        text(x, y++, correction_dv(f, &a->g) > CORRECTION_LIMIT ? RED : TEXT, w,
+             "CORRECTIONS    %7.0f /%3.0f m/s", correction_dv(f, &a->g), CORRECTION_LIMIT);
+        break;
+    case CAPTURE:
+        if (p->lunar == 1) {
+            text(x, y++, p->lunar_peri > 50 ? GREEN : RED, w,
+                 "LUNAR PERI     %12.0f km", p->lunar_peri);
+            text(x, y++, p->lunar_apo < 20000 ? GREEN : AMBER, w,
+                 "LUNAR APO      %12.0f km", p->lunar_apo);
+        } else {
+            text(x, y++, DIM, w, "LUNAR ORBIT       not bound");
+        }
+        break;
+    case SLINGSHOT:
+        text(x, y++, p->c3 > 0 ? GREEN : TEXT, w, "ENERGY C3      %12.2f %s", p->c3,
+             p->c3 > 0 ? "free" : "bound");
+        break;
+    case AEROBRAKE:
+        if (p->pass_apo >= 0) {
+            text(x, y++, p->pass_apo < 10000 ? GREEN : TEXT, w,
+                 "APOGEE AFTER PASS %9.0f km", p->pass_apo);
+            text(x, y++, TEXT, w, "PERIGEE AFTER     %9.0f km", p->pass_peri);
+            text(x, y++, p->pass_load > 3 && !f->folded ? AMBER : TEXT, w,
+                 "PEAK AIR LOAD     %9.1f m/s2", p->pass_load);
+        } else {
+            double peri, apo;
+            orbit_shape(EARTH_MU, e.x, e.y, e.vx, e.vy, &peri, &apo);
+            text(x, y++, TEXT, w, "APOGEE            %9.0f km", apo - EARTH_R);
+            text(x, y++, TEXT, w, "PERIGEE           %9.0f km", peri - EARTH_R);
+        }
+        break;
+    }
 }
 
 void ui_poll(const App *a, const char *go[3], char why[3][64])
@@ -242,24 +337,38 @@ void ui_poll(const App *a, const char *go[3], char why[3][64])
     const Burn *d = &a->draft;
     double queued = 0;
     for (int i = 0; i < a->f.nburn; i++)
-        queued += a->f.burns[i].dv - a->f.burns[i].done;
+        if (a->f.burns[i].mode != LAUNCH)
+            queued += a->f.burns[i].dv - a->f.burns[i].done;
 
     for (int i = 0; i < 3; i++)
         go[i] = "GO", why[i][0] = 0;
-    if (a->path.status != FLYING) {
+    int uses_air = a->f.mission == AEROBRAKE || a->f.mission == FREE_RETURN;
+    int decays = a->f.mission == AEROBRAKE && a->path.pass_apo >= 0;
+    if (a->path.status != FLYING && !decays) {
         go[0] = "NO-GO";
         snprintf(why[0], 64, "that trajectory ends in the ground");
-    } else if (a->path.perigee < ATMOSPHERE) {
+    } else if (a->path.perigee < ATMOSPHERE && !uses_air) {
         go[0] = "NO-GO";
         snprintf(why[0], 64, "dips into the air at %.0f km", a->path.perigee);
     }
+    if (d->mode == LAUNCH)
+        return;     /* the booster's loads and fuel are its own */
     if (d->throttle > 0.9) {
         go[1] = "NO-GO";
         snprintf(why[1], 64, "arrays will not take that load");
     } else if (d->throttle > 0.6) {
         snprintf(why[1], 64, "arrays will run close to limits");
     }
-    if (d->dv + queued > a->f.dv_left) {
+    if (a->setup.on[OPT_DAMAGE] && a->f.mission == AEROBRAKE) {
+        if (a->path.pass_load > 45) {
+            go[1] = "NO-GO";
+            snprintf(why[1], 64, "that pass burns us up");
+        } else if (a->path.pass_load > 3 && !a->f.folded) {
+            go[1] = "NO-GO";
+            snprintf(why[1], 64, "fold the arrays for that pass");
+        }
+    }
+    if (d->dv + queued > a->f.dv_left + 1e-6) {
         go[2] = "NO-GO";
         snprintf(why[2], 64, "only %.0f m/s unplanned", fmax(0, a->f.dv_left - queued));
     }
@@ -273,15 +382,28 @@ static void draw_plan(const App *a, Rect r)
     const Burn *d = &a->draft;
     if (a->over) {
         text(x, y, a->over > 0 ? GREEN : RED, w, a->over > 0 ? "MISSION SUCCESS" : "MISSION LOST");
-        text(x, y + 2, TEXT, w, "r  fly it again     q  leave the room");
+        if (a->over > 0)
+            text(x, y + 1, TEXT, w, "Score %d", a->score);
+        text(x, y + 3, TEXT, w, "r  fly it again   o  missions   q  quit");
+    } else if (a->plan == PLAN_DRAFT && d->mode == LAUNCH) {
+        format_met(met, sizeof met, d->t);
+        text(x, y++, AMBER, w, "LAUNCH     %s  (in %.0f s)", met, d->t - a->f.t);
+        text(x, y++, TEXT, w, "heading %6.1f deg   speed %6.3f km/s",
+             fmod(d->aim * 180 / 3.14159265358979 + 360, 360), d->dv / 1000);
+        y++;
+        text(x, y++, DIM, w, "left/right 0.1 deg  a/d 1  A/D 10");
+        text(x, y++, DIM, w, "up/down 1 m/s  w/s 10");
+        text(x, y++, DIM, w, "[ ] launch 10 min sooner / later");
+        text(x, y++, DIM, w, "Enter poll the room  Esc scrub");
     } else if (a->plan == PLAN_DRAFT) {
         format_met(met, sizeof met, d->t);
         text(x, y++, AMBER, w, "NEW BURN   %s  (in %.0f s)", met, d->t - a->f.t);
-        text(x, y++, TEXT, w, "%-10s %6.0f m/s  throttle %3.0f%%  %4.0f s",
-             mode_names[d->mode], d->dv, d->throttle * 100, d->dv / (d->throttle * ACCEL_MAX));
+        text(x, y++, TEXT, w, "%-10s %6.1f m/s  throttle %3.0f%%  %4.0f s",
+             mode_names[d->mode], d->dv, fmin(d->throttle, a->f.cap) * 100,
+             d->dv / (fmin(d->throttle, a->f.cap) * ACCEL_MAX));
         y++;
         text(x, y++, DIM, w, "left/right 10s  a/d 1min  A/D 10min");
-        text(x, y++, DIM, w, "up/down 1m/s    w/s 10    W/S 100");
+        text(x, y++, DIM, w, "up/down 1  w/s 10  W/S 100  [ ] 0.1");
         text(x, y++, DIM, w, "m direction  t throttle");
         text(x, y++, DIM, w, "Enter poll the room  Esc scrub");
     } else if (a->plan == PLAN_POLL) {
@@ -304,11 +426,16 @@ static void draw_plan(const App *a, Rect r)
         for (int i = 0; i < a->f.nburn && y < r.y + r.h - 3; i++) {
             const Burn *b = &a->f.burns[i];
             format_met(met, sizeof met, b->t);
+            if (b->mode == LAUNCH) {
+                text(x, y++, TEXT, w, "%s LAUNCH %6.3f km/s %5.1f deg", met, b->dv / 1000,
+                     fmod(b->aim * 180 / 3.14159265358979 + 360, 360));
+                continue;
+            }
             text(x, y++, i == 0 && burning(&a->f) ? AMBER : TEXT, w, "%s %-10s %5.0f m/s %3.0f%%",
-                 met, mode_names[b->mode], b->dv - b->done, b->throttle * 100);
+                 met, mode_names[b->mode], b->dv - b->done, fmin(b->throttle, a->f.cap) * 100);
         }
-        text(x, r.y + r.h - 3, DIM, w, "n new burn  x scrub last  Tab view  +/- zoom");
-        text(x, r.y + r.h - 2, DIM, w, "space hold  ,/. warp  r restart  q quit");
+        text(x, r.y + r.h - 3, DIM, w, "n burn  x scrub  f fold  o options  Tab view");
+        text(x, r.y + r.h - 2, DIM, w, "space hold  ,/. warp  +/- zoom  r  q");
     }
 }
 
@@ -395,6 +522,39 @@ static void flush_screen(void)
     }
 }
 
+static void draw_modal(const App *a)
+{
+    Rect r = { (W - 88) / 2, (H - 23) / 2, 88, 23 };
+    for (int j = 0; j < r.h; j++)
+        for (int i = 0; i < r.w; i++)
+            put(r.x + i, r.y + j, ' ', TEXT);
+    panel(r, "MISSION BRIEFING");
+    int x = r.x + 3, y = r.y + 2, w = r.w - 6;
+    const Setup *m = &a->menu;
+
+    text(x, y++, a->cursor == 0 ? BLUE : TEXT, w, "%c MISSION   < %s >",
+         a->cursor == 0 ? '>' : ' ', mission_labels[m->mission].name);
+    text(x + 4, y++, TEXT, w - 4, "%s", mission_labels[m->mission].help);
+    text(x + 4, y++, GREEN, w - 4, "%s", mission_goal[m->mission]);
+    text(x, y++, a->cursor == 1 ? BLUE : TEXT, w, "%c LAUNCH    < %s >", a->cursor == 1 ? '>' : ' ',
+         m->mission == AEROBRAKE ? "already in high orbit"
+         : m->direct ? "STRAIGHT UP" : "PARKING ORBIT");
+    y++;
+    text(x, y++, DIM, w, "MECHANICS");
+    for (int i = 0; i < OPTIONS; i++) {
+        int sel = a->cursor == i + 2;
+        text(x, y, sel ? BLUE : m->on[i] ? WHITE : DIM, 27, "%c [%c] %s",
+             sel ? '>' : ' ', m->on[i] ? 'x' : ' ', option_labels[i].name);
+        text(x + 28, y++, sel ? TEXT : DIM, w - 28, "%s", option_labels[i].help);
+    }
+    y += 2;
+    text(x, y++, TEXT, w, "up/down select   space toggle   left/right change");
+    int changed = !a->started || memcmp(m, &a->setup, sizeof *m);
+    text(x, y++, changed ? AMBER : TEXT, w, "%s",
+         !a->started ? "Enter  begin" : changed ? "Enter  restart with these   Esc  discard"
+                                                : "Enter  resume");
+}
+
 void ui_draw(const App *a, int cols, int rows)
 {
     W = cols > MAX_COLS ? MAX_COLS : cols;
@@ -416,10 +576,12 @@ void ui_draw(const App *a, int cols, int rows)
     text(1, 0, BLUE, W, "APOGEE  MISSION CONTROL");
     text(27, 0, WHITE, W, "%s", met);
     text(45, 0, a->paused ? AMBER : TEXT, W, a->paused ? "HOLD" : "WARP %dx", warps[a->warp]);
-    text(W - 50, 0, DIM, 49, "PASS THE MOON %.0f-%.0f km UP, ANTENNA INTACT", FLYBY_LOW, FLYBY_HIGH);
+    const char *goal = mission_goal[a->f.mission];
+    int gx = W - (int)strlen(goal) - 2;
+    text(gx > 58 ? gx : 58, 0, DIM, W, "%s", goal);
 
     int side = 40, bottom = 10, main_h = H - 1 - bottom;
-    int veh_h = main_h - 15;
+    int veh_h = main_h - 14;
     if (veh_h > 16)
         veh_h = 16;
     draw_plot(a, (Rect){ 0, 1, W - side, main_h });
@@ -427,5 +589,7 @@ void ui_draw(const App *a, int cols, int rows)
     draw_telemetry(a, (Rect){ W - side, 1 + veh_h, side, main_h - veh_h });
     draw_plan(a, (Rect){ 0, H - bottom, W / 2, bottom });
     draw_log(a, (Rect){ W / 2, H - bottom, W - W / 2, bottom });
+    if (a->modal)
+        draw_modal(a);
     flush_screen();
 }

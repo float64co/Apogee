@@ -3,14 +3,15 @@
 #define UI_H
 
 #include "body.h"
-#include "sim.h"
+#include "game.h"
 
 #define PATH_MAX_POINTS 8000
 #define LOG_LINES 32
-#define HORIZON (7 * 86400.0)
+#define HORIZON (14 * 86400.0)
 
 enum { VIEW_EARTH, VIEW_SYSTEM, VIEW_MOON, VIEWS };
 enum { PLAN_IDLE, PLAN_DRAFT, PLAN_POLL };
+#define MENU_ROWS (OPTIONS + 2)     /* mission, launch, mechanics */
 
 typedef struct {
     double t[PATH_MAX_POINTS], x[PATH_MAX_POINTS], y[PATH_MAX_POINTS];
@@ -18,6 +19,12 @@ typedef struct {
     double moon_alt, moon_t;    /* closest predicted approach */
     double perigee;             /* lowest predicted altitude over Earth */
     int status;
+    /* What the mission cares about; altitudes in km, negative if unknown. */
+    double entry_peri;          /* free return: perigee at atmosphere entry */
+    double pass_apo, pass_peri, pass_load;  /* orbit after the next air pass */
+    double lunar_peri, lunar_apo;           /* capture */
+    int lunar;                  /* 0 none, 1 bound, 2 flying past */
+    double c3;                  /* slingshot: energy at the end, km^2/s^2 */
 } Path;
 
 typedef struct {
@@ -29,6 +36,11 @@ typedef struct {
     double zoom;
     char log[LOG_LINES][100];
     int nlog;
+    Setup setup, menu;          /* in force, and being edited */
+    Gremlins g;
+    int modal, cursor, started;
+    double fold_at;             /* when a fold command arrives, or 0 */
+    int score;
 } App;
 
 void ui_draw(const App *a, int cols, int rows);

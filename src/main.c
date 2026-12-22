@@ -40,42 +40,87 @@ static void predict(void)
 {
     static Flight f;
     Path *p = &app.path;
-    f = app.f;
+    f = ground_estimate(&app.setup, &app.g, &app.f);
     if (app.plan != PLAN_IDLE)
         flight_add_burn(&f, app.draft);
-    f.moon_best = 1e9;
-    p->n = 0;
-    p->moon_alt = 1e9;
-    p->perigee = 1e9;
-    p->moon_t = f.t;
+    if (app.fold_at)
+        f.folded = !f.folded;
+    *p = (Path){ .moon_alt = 1e9, .perigee = 1e9, .moon_t = f.t, .entry_peri = -1e9,
+                 .pass_apo = -1, .pass_peri = -1, .c3 = 0 };
     double end = f.t + HORIZON;
-    for (int i = 0; p->n < PATH_MAX_POINTS; i++) {
-        double ma = moon_alt(&f), ea = earth_alt(&f);
+    int in_air = earth_alt(&f) < ATMOSPHERE, passed = 0;
+    for (int i = 0; i < 300000; i++) {
+        double ma = moon_alt(&f), ea = earth_alt(&f), peri, apo;
         if (ma < p->moon_alt)
             p->moon_alt = ma, p->moon_t = f.t;
-        if (ea < p->perigee)
+        if (!f.pad && ea < p->perigee)
             p->perigee = ea;
         /* Burns take many tiny steps; keep only some of them. */
-        if (!burning(&f) || i % 16 == 0) {
+        if (!f.pad && p->n < PATH_MAX_POINTS && (!burning(&f) || i % 16 == 0)) {
             p->t[p->n] = f.t;
             p->x[p->n] = f.x;
             p->y[p->n] = f.y;
             p->n++;
         }
+
+        if (app.f.mission == FREE_RETURN && ea < ATMOSPHERE && p->moon_alt < 15000
+            && f.x * f.vx + f.y * f.vy < 0) {
+            orbit_shape(EARTH_MU, f.x, f.y, f.vx, f.vy, &peri, &apo);
+            p->entry_peri = peri - EARTH_R;
+            break;      /* that's home: nothing more to plot */
+        }
+        if (app.f.mission == AEROBRAKE && !passed) {
+            if (ea < ATMOSPHERE) {
+                in_air = 1;
+                p->pass_load = fmax(p->pass_load, drag_accel(&f));
+            } else if (in_air) {
+                passed = 1;
+                orbit_shape(EARTH_MU, f.x, f.y, f.vx, f.vy, &peri, &apo);
+                p->pass_apo = apo - EARTH_R;
+                p->pass_peri = peri - EARTH_R;
+            }
+        }
+        if (app.f.mission == CAPTURE && !f.nburn && !p->lunar && ma < MOON_SOI) {
+            double rx, ry, vx, vy;
+            moon_relative(&f, &rx, &ry, &vx, &vy);
+            orbit_shape(MOON_MU, rx, ry, vx, vy, &peri, &apo);
+            p->lunar = apo > 0 ? 1 : 2;
+            p->lunar_peri = peri - MOON_R;
+            p->lunar_apo = apo - MOON_R;
+        }
         if (f.status != FLYING || f.t >= end)
             break;
         flight_step(&f, end - f.t);
     }
+    p->c3 = f.vx * f.vx + f.vy * f.vy - 2 * EARTH_MU / hypot(f.x, f.y);
     p->status = f.status;
 }
 
 static void restart(void)
 {
-    app = (App){ .zoom = 1, .view = VIEW_EARTH };
-    flight_init(&app.f);
+    static unsigned long long flights;
+    Setup s = app.menu;
+    app = (App){ .zoom = 1, .setup = s, .menu = s, .started = 1 };
+    mission_setup(&app.f, s.mission);
+    gremlins_init(&app.g, (unsigned long long)time(NULL) + ++flights);
+    if (s.direct && s.mission != AEROBRAKE)
+        flight_pad(&app.f, app.f.moon_phase);
     body_init(&app.body);
-    note("Parking orbit, 300 km. You have the room.");
-    note("Plot a burn to the Moon: press n.");
+    if (!s.on[OPT_DAMAGE])
+        body_toughen(&app.body);
+    app.view = s.mission == FLYBY || s.mission == FREE_RETURN ? VIEW_EARTH : VIEW_SYSTEM;
+    if (s.mission == AEROBRAKE) {
+        app.zoom = 3.5;
+        note("High orbit, 300 x 100000 km. 150 m/s aboard.");
+        note("Lower the perigee into the air. f folds.");
+    } else if (app.f.pad) {
+        app.view = VIEW_SYSTEM;
+        note("On the pad. The booster climbs straight up.");
+        note("Press n to aim. Lead the Moon.");
+    } else {
+        note("Parking orbit, 300 km. You have the room.");
+        note("Plot your burn: press n.");
+    }
     predict();
 }
 
@@ -85,39 +130,94 @@ static void end_mission(int result, const char *why)
         return;
     app.over = result;
     app.plan = PLAN_IDLE;
+    if (result > 0) {
+        int whole = 0;
+        for (int i = 0; i < app.body.ns; i++)
+            whole += !app.body.s[i].broken;
+        app.score = mission_score(&app.setup, &app.f, (double)whole / app.body.ns);
+    }
     note("%s", why);
+}
+
+static int arrays_left(void)
+{
+    return body_has(&app.body, PANEL_L) + body_has(&app.body, PANEL_R);
+}
+
+static void slow_to(int index)
+{
+    if (app.warp > index)
+        app.warp = index;
 }
 
 /* Move the mission on by one frame of real time. */
 static void tick(double real)
 {
-    static int was_burning, was_soi, was_air, had[3] = { 1, 1, 1 }, warned;
-    if (app.paused)
+    static int was_soi, was_air, was_dark, had[3], warned, low_batt;
+    if (app.paused || app.over || app.modal)
         return;
     Flight *f = &app.f;
-    if (f->t == 0)
-        was_burning = was_soi = was_air = warned = 0, had[0] = had[1] = had[2] = 1;
+    if (f->t == 0) {
+        was_soi = was_air = was_dark = warned = low_batt = 0;
+        had[0] = had[1] = had[2] = 1;
+    }
 
-    int loaded = burning(f) || drag_accel(f) > 0.05;
-    if (loaded && app.warp > SLOW_WARP)
-        app.warp = SLOW_WARP;
+    if (burning(f) || drag_accel(f) > 0.05)
+        slow_to(SLOW_WARP);
     double left = real * warps[app.warp];
-    while (left > 1e-9 && f->status == FLYING) {
-        double before = f->t;
-        flight_step(f, left);
+    int result = 0;
+    while (left > 1e-9 && f->status == FLYING && !result) {
+        double before = f->t, h = left;
+        if (app.fold_at) {
+            if (f->t >= app.fold_at - 1e-6) {
+                app.fold_at = 0;
+                f->folded = !f->folded;
+                note(f->folded ? "Arrays stowed." : "Arrays deployed.");
+            } else {
+                h = fmin(h, app.fold_at - f->t);
+            }
+        }
+        if (f->pad && f->nburn && f->burns[0].mode == LAUNCH && !f->burns[0].started)
+            on_ignition(&app.setup, &app.g, f);
+        if (burning(f) && !f->burns[0].started) {
+            on_ignition(&app.setup, &app.g, f);
+            note("Ignition.");
+        }
+        int burns = f->nburn, lit = burning(f), grounded = f->pad;
+        flight_step(f, h);
         left -= f->t - before;
+        if (f->nburn < burns || (lit && !burning(f))) {
+            on_cutoff(&app.setup, &app.g, f);
+            if (grounded)
+                note("Liftoff. Booster away at %d km.", (int)LAUNCH_ALT);
+            else
+                note("Cutoff. %.0f m/s remaining.", f->dv_left);
+        }
+
+        int fault = gremlins_step(&app.setup, &app.g, f, f->t - before, arrays_left());
+        if (fault == FAULT_THRUSTER) {
+            note("GUIDO: thruster valve stuck. 25%% max.");
+        } else if (fault == FAULT_LEAK) {
+            note("EECOM: propellant leak!");
+        } else if (fault == FAULT_CRACK) {
+            for (int i = 0; i < app.body.ns; i++)
+                if (app.body.n[app.body.s[i].b].part == PANEL_L)
+                    app.body.s[i].limit *= 0.55;
+            note("EECOM: cracked boom, port side.");
+        }
+        if (fault)
+            slow_to(SLOW_WARP);
+
+        result = mission_result(f, &app.g);
         if (app.warp > SLOW_WARP && (burning(f) || drag_accel(f) > 0.05))
             break;      /* slow down before anything dramatic happens */
     }
 
-    double thrust = burning(f) ? f->burns[0].throttle * ACCEL_MAX : 0;
+    double thrust = burning(f) ? fmin(f->burns[0].throttle, f->cap) * ACCEL_MAX : 0;
+    app.body.folded = f->folded;
     body_run(&app.body, real, thrust, drag_accel(f));
 
-    if (burning(f) != was_burning) {
-        was_burning = burning(f);
-        note(was_burning ? "Ignition." : "Cutoff. %.0f m/s remaining.", f->dv_left);
-    }
-    int air = f->status == FLYING && earth_alt(f) < ATMOSPHERE;
+    int air = f->status == FLYING && !f->pad && earth_alt(f) < ATMOSPHERE;
     if (air && !was_air)
         note("Atmospheric interface. Hang on.");
     was_air = air;
@@ -128,11 +228,16 @@ static void tick(double real)
         was_soi = soi;
         if (soi) {
             note("Lunar sphere of influence. The Moon has us.");
-            if (app.warp > 3)
-                app.warp = 3;       /* 600x: don't blink and miss it */
+            slow_to(3);     /* 600x: don't blink and miss it */
         } else {
             note("Leaving the Moon. Closest was %.0f km.", f->moon_best);
         }
+    }
+    int dark = app.setup.on[OPT_BLACKOUT] && occulted(f);
+    if (dark != was_dark) {
+        was_dark = dark;
+        note(dark ? "Loss of signal. Behind the Moon." : "Signal reacquired.");
+        slow_to(2);
     }
 
     static const int parts[3] = { PANEL_L, PANEL_R, DISH };
@@ -150,22 +255,65 @@ static void tick(double real)
     if (worst > 0.75 && !warned)
         note("GUIDO: structure at %.0f%% of limit.", worst * 100);
     warned = worst > 0.75;
+    if (app.setup.on[OPT_POWER] && app.g.battery < 0.3 && !low_batt)
+        note("EECOM: battery under 30%%.");
+    low_batt = app.g.battery < 0.3;
 
     if (f->status == HIT_EARTH)
         end_mission(-1, "Loss of signal. Vehicle down over Earth.");
     else if (f->status == HIT_MOON)
         end_mission(-1, "Loss of signal. New crater on the Moon.");
+    else if (app.setup.on[OPT_DAMAGE] && drag_accel(f) > 45)
+        end_mission(-1, "Vehicle broke up in the atmosphere.");
     else if (!had[2])
         end_mission(-1, "No antenna, no mission. Signal lost.");
-    else if (!had[0] && !had[1])
+    else if (!app.setup.on[OPT_POWER] && !had[0] && !had[1])
         end_mission(-1, "Both arrays gone. Batteries fading.");
-    else if (f->flyby)
-        end_mission(1, "Flyby confirmed. The room is on its feet.");
+    else if (app.setup.on[OPT_POWER] && app.g.battery <= 0)
+        end_mission(-1, "Battery flat. The vehicle is silent.");
+    else if (result > 0)
+        end_mission(1, "Mission complete. The room is on its feet.");
+    else if (result < 0)
+        end_mission(-1, "Home, but the corrections cost too much.");
+}
+
+static double queued_launch(void)
+{
+    return app.f.nburn && app.f.burns[0].mode == LAUNCH ? app.f.burns[0].t : -1;
+}
+
+static void edit_launch(int key)
+{
+    Burn *d = &app.draft;
+    double deg = 3.14159265358979 / 180;
+    switch (key) {
+    case K_LEFT: d->aim += 0.1 * deg; break;    /* anticlockwise */
+    case K_RIGHT: d->aim -= 0.1 * deg; break;
+    case 'a': d->aim += deg; break;
+    case 'd': d->aim -= deg; break;
+    case 'A': d->aim += 10 * deg; break;
+    case 'D': d->aim -= 10 * deg; break;
+    case K_UP: d->dv += 1; break;
+    case K_DOWN: d->dv -= 1; break;
+    case 'w': d->dv += 10; break;
+    case 's': d->dv -= 10; break;
+    case '[': d->t -= 600; break;
+    case ']': d->t += 600; break;
+    default: return;
+    }
+    d->aim = remainder(d->aim, 360 * deg);
+    d->dv = fmin(fmax(d->dv, LAUNCH_MIN), LAUNCH_MAX);
+    d->t = fmax(d->t, app.f.t + 5 + uplink_delay(&app.setup, &app.f));
+    predict();
 }
 
 static void edit_draft(int key)
 {
     Burn *d = &app.draft;
+    if (d->mode == LAUNCH) {
+        edit_launch(key);
+        return;
+    }
     switch (key) {
     case K_LEFT: d->t -= 10; break;
     case K_RIGHT: d->t += 10; break;
@@ -179,19 +327,77 @@ static void edit_draft(int key)
     case 's': d->dv -= 10; break;
     case 'W': d->dv += 100; break;
     case 'S': d->dv -= 100; break;
+    case ']': d->dv += 0.1; break;
+    case '[': d->dv -= 0.1; break;
     case 'm': d->mode = (d->mode + 1) % MODES; break;
     case 't': d->throttle = d->throttle >= 1 ? 0.25 : d->throttle + 0.25; break;
     default: return;
     }
-    d->t = fmax(d->t, app.f.t + 5);
-    d->dv = fmin(fmax(d->dv, 1), DV_BUDGET);
+    d->t = fmax(d->t, app.f.t + 5 + uplink_delay(&app.setup, &app.f));
+    d->dv = fmin(fmax(d->dv, 0.1), app.f.budget);
+    if (app.f.pad)      /* nothing fires before liftoff */
+        d->t = fmax(d->t, queued_launch() + 60);
     predict();
+}
+
+static int no_signal(void)
+{
+    return app.setup.on[OPT_BLACKOUT] && occulted(&app.f);
+}
+
+static void new_draft(void)
+{
+    double lead = uplink_delay(&app.setup, &app.f);
+    app.draft = (Burn){ .t = ceil((app.f.t + fmax(600, lead + 60)) / 10) * 10,
+                        .mode = PROGRADE, .dv = 3000, .throttle = 0.5 };
+    if (app.f.mission == AEROBRAKE)
+        app.draft = (Burn){ .t = app.draft.t, .mode = RETROGRADE, .dv = 8, .throttle = 0.25 };
+    else if (app.g.first_burn >= 0)     /* later burns are usually small */
+        app.draft.dv = 20;
+    if (app.f.pad && queued_launch() < 0) {
+        app.draft = (Burn){ .t = app.draft.t, .mode = LAUNCH, .dv = 10850,
+                            .aim = atan2(app.f.y, app.f.x) };
+    } else if (app.f.pad) {
+        app.draft.t = fmax(app.draft.t, queued_launch() + 3600);
+        app.draft.dv = 20;
+    }
+}
+
+static void menu_key(int key)
+{
+    Setup *m = &app.menu;
+    int step = key == K_LEFT ? -1 : 1;
+    if (key == K_UP || key == 'w' || key == 'k') {
+        app.cursor = (app.cursor + MENU_ROWS - 1) % MENU_ROWS;
+    } else if (key == K_DOWN || key == 's' || key == 'j') {
+        app.cursor = (app.cursor + 1) % MENU_ROWS;
+    } else if (key == K_LEFT || key == K_RIGHT || key == ' ') {
+        if (app.cursor == 0)
+            m->mission = (m->mission + MISSIONS + step) % MISSIONS;
+        else if (app.cursor == 1)
+            m->direct = !m->direct;
+        else
+            m->on[app.cursor - 2] = !m->on[app.cursor - 2];
+    } else if (key == '\r' || key == '\n') {
+        if (!app.started || memcmp(m, &app.setup, sizeof *m))
+            restart();
+        else
+            app.modal = 0;
+    } else if ((key == 27 || key == 'o') && app.started) {
+        app.menu = app.setup;
+        app.modal = 0;
+    }
 }
 
 static void handle(int key)
 {
     if (key == 'q') {
         stop = 1;
+    } else if (app.modal) {
+        menu_key(key);
+    } else if (key == 'o') {
+        app.modal = 1;
+        app.cursor = 0;
     } else if (key == 'r' && (app.over || app.plan == PLAN_IDLE)) {
         restart();
     } else if (key == '\t') {
@@ -214,15 +420,27 @@ static void handle(int key)
     } else if (app.plan == PLAN_IDLE) {
         if (key == 'n') {
             /* The clock holds while you plot, so the burn can't slip past. */
-            app.draft = (Burn){ .t = ceil(app.f.t / 10) * 10 + 600, .mode = PROGRADE,
-                                .dv = 3000, .throttle = 0.5 };
+            new_draft();
             app.plan = PLAN_DRAFT;
             app.paused = 1;
             predict();
+        } else if (key == 'f') {
+            if (no_signal())
+                note("No signal: the command won't get there.");
+            else if (!app.fold_at) {
+                app.fold_at = app.f.t + uplink_delay(&app.setup, &app.f) + 1e-3;
+                note("%s command sent.", app.f.folded ? "Deploy" : "Fold");
+                predict();
+            }
         } else if (key == 'x' && app.f.nburn && !(app.f.nburn == 1 && burning(&app.f))) {
-            app.f.nburn--;
-            note("Last burn scrubbed.");
-            predict();
+            double t = app.f.burns[app.f.nburn - 1].t;
+            if (no_signal() || t < app.f.t + uplink_delay(&app.setup, &app.f)) {
+                note("Too late to reach that burn.");
+            } else {
+                app.f.nburn--;
+                note("Last burn scrubbed.");
+                predict();
+            }
         }
     } else if (key == 27) {
         app.plan = app.plan == PLAN_POLL ? PLAN_DRAFT : PLAN_IDLE;
@@ -231,8 +449,17 @@ static void handle(int key)
     } else if (key == '\r' || key == '\n') {
         if (app.plan == PLAN_DRAFT) {
             app.plan = PLAN_POLL;
+        } else if (no_signal()) {
+            note("No signal: can't uplink. Esc to wait.");
+        } else if (app.draft.t < app.f.t + uplink_delay(&app.setup, &app.f)) {
+            note("Too late to uplink. Move it later.");
         } else if (flight_add_burn(&app.f, app.draft)) {
-            note("%s %.0f m/s is in the plan.", mode_names[app.draft.mode], app.draft.dv);
+            if (app.draft.mode == LAUNCH) {
+                flight_pad(&app.f, app.draft.aim);      /* roll out to the pad */
+                note("Launch is in the plan.");
+            } else {
+                note("%s %.1f m/s is in the plan.", mode_names[app.draft.mode], app.draft.dv);
+            }
             app.plan = PLAN_IDLE;
             app.paused = 0;
             predict();
@@ -299,7 +526,11 @@ int main(void)
     fputs("\033[?1049h\033[?25l\033[2J", stdout);
     fflush(stdout);
 
+    /* Start on the briefing, over a mission ready to go. */
+    app.menu.on[OPT_DAMAGE] = 1;
     restart();
+    app.started = 0;
+    app.modal = 1;
     double last = now(), predicted = last;
     while (!stop) {
         struct pollfd in = { .fd = STDIN_FILENO, .events = POLLIN };
@@ -313,7 +544,7 @@ int main(void)
             continue;
         last = t;
         tick(fmin(dt, 0.1));
-        if (!app.paused && t - predicted > 0.5) {
+        if (!app.paused && !app.modal && !app.over && t - predicted > 0.5) {
             predict();
             predicted = t;
         }

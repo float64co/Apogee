@@ -1,18 +1,32 @@
 #include <math.h>
 #include "sim.h"
 
-const char *mode_names[MODES] = { "PROGRADE", "RETROGRADE", "RADIAL OUT", "RADIAL IN" };
+const char *mode_names[MODES + 1] = { "PROGRADE", "RETROGRADE", "RADIAL OUT", "RADIAL IN", "LAUNCH" };
 
 #define DRAG_AREA 0.04          /* Cd * A / m, m^2 per kg */
+#define DRAG_AREA_FOLDED 0.015
 
 void flight_init(Flight *f)
 {
     *f = (Flight){0};
-    f->x = EARTH_R + 300.0;
-    f->vy = sqrt(EARTH_MU / f->x);
     f->moon_phase = 2.2;
-    f->dv_left = DV_BUDGET;
+    /* Start in a parking orbit on the side of the Earth facing the Moon. */
+    double r = EARTH_R + 300.0, v = sqrt(EARTH_MU / r);
+    f->x = r * cos(f->moon_phase);
+    f->y = r * sin(f->moon_phase);
+    f->vx = -v * sin(f->moon_phase);
+    f->vy = v * cos(f->moon_phase);
+    f->dv_left = f->budget = DV_BUDGET;
+    f->cap = 1;
     f->moon_best = 1e9;
+}
+
+void flight_pad(Flight *f, double aim)
+{
+    f->pad = 1;
+    f->x = EARTH_R * cos(aim);
+    f->y = EARTH_R * sin(aim);
+    f->vx = f->vy = 0;
 }
 
 static double moon_rate(void)
@@ -41,7 +55,7 @@ double moon_alt(const Flight *f)
 
 int burning(const Flight *f)
 {
-    return f->status == FLYING && f->nburn > 0 && f->t >= f->burns[0].t - 1e-6
+    return f->status == FLYING && !f->pad && f->nburn > 0 && f->t >= f->burns[0].t - 1e-6
         && f->dv_left > 1e-6;
 }
 
@@ -82,6 +96,26 @@ void thrust_dir(const Flight *f, int mode, double *ux, double *uy)
     }
 }
 
+void moon_relative(const Flight *f, double *rx, double *ry, double *vx, double *vy)
+{
+    double mx, my, w = moon_rate();
+    moon_pos(f, f->t, &mx, &my);
+    *rx = f->x - mx;
+    *ry = f->y - my;
+    *vx = f->vx + w * my;
+    *vy = f->vy - w * mx;
+}
+
+void orbit_shape(double mu, double rx, double ry, double vx, double vy,
+                 double *peri, double *apo)
+{
+    double r = hypot(rx, ry), e = (vx * vx + vy * vy) / 2 - mu / r;
+    double h = rx * vy - ry * vx;
+    double ecc = sqrt(fmax(0, 1 + 2 * e * h * h / (mu * mu)));
+    *peri = h * h / mu / (1 + ecc);
+    *apo = e < 0 ? -mu / (2 * e) * (1 + ecc) : -1;
+}
+
 double drag_accel(const Flight *f)
 {
     double h = earth_alt(f);
@@ -89,7 +123,7 @@ double drag_accel(const Flight *f)
         return 0;
     double rho = 1.225 * exp(-h / 7.2);         /* kg/m^3 */
     double v = hypot(f->vx, f->vy) * 1000.0;    /* m/s */
-    return 0.5 * rho * v * v * DRAG_AREA;
+    return 0.5 * rho * v * v * (f->folded ? DRAG_AREA_FOLDED : DRAG_AREA);
 }
 
 /* d(state)/dt for state = {x, y, vx, vy} at time t. */
@@ -109,10 +143,11 @@ static void deriv(const Flight *f, double t, const double s[4], double out[4])
     at.vx = s[2];
     at.vy = s[3];
     if (burning(f)) {
-        double ux, uy, a = f->burns[0].throttle * ACCEL_MAX / 1000.0;
-        thrust_dir(&at, f->burns[0].mode, &ux, &uy);
-        ax += a * ux;
-        ay += a * uy;
+        const Burn *b = &f->burns[0];
+        double ux, uy, a = fmin(b->throttle, f->cap) * ACCEL_MAX * (1 + b->err) / 1000.0;
+        thrust_dir(&at, b->mode, &ux, &uy);
+        ax += a * (ux * cos(b->skew) - uy * sin(b->skew));
+        ay += a * (ux * sin(b->skew) + uy * cos(b->skew));
     }
     double drag = drag_accel(&at) / 1000.0, v = hypot(s[2], s[3]);
     if (drag > 0 && v > 0) {
@@ -123,6 +158,35 @@ static void deriv(const Flight *f, double t, const double s[4], double out[4])
     out[1] = s[3];
     out[2] = ax;
     out[3] = ay;
+}
+
+static void pop_burn(Flight *f)
+{
+    for (int i = 1; i < f->nburn; i++)
+        f->burns[i - 1] = f->burns[i];
+    f->nburn--;
+}
+
+/* Waiting on the ground; when the time comes, the booster does the climb. */
+static void pad_step(Flight *f, double max_h)
+{
+    const Burn *b = &f->burns[0];
+    int due = f->nburn && b->mode == LAUNCH;
+    if (due && f->t >= b->t - 1e-6) {
+        double a = b->aim + b->skew / 2, r = EARTH_R + LAUNCH_ALT;
+        double v = b->dv * (1 + b->err / 10) / 1000.0;
+        f->x = r * cos(a);
+        f->y = r * sin(a);
+        f->vx = v * cos(a);
+        f->vy = v * sin(a);
+        f->pad = 0;
+        pop_burn(f);
+        return;
+    }
+    double h = fmin(max_h, 900);
+    if (due)
+        h = fmin(h, b->t - f->t);
+    f->t += h;
 }
 
 static double step_size(const Flight *f)
@@ -142,6 +206,10 @@ void flight_step(Flight *f, double max_h)
 {
     if (f->status != FLYING || max_h <= 0)
         return;
+    if (f->pad) {
+        pad_step(f, max_h);
+        return;
+    }
     double h = step_size(f);
     if (h > max_h)
         h = max_h;
@@ -149,7 +217,7 @@ void flight_step(Flight *f, double max_h)
     int thrusting = burning(f);
     if (thrusting) {
         Burn *b = &f->burns[0];
-        double a = b->throttle * ACCEL_MAX;
+        double a = fmin(b->throttle, f->cap) * ACCEL_MAX;
         double left = fmin(b->dv - b->done, f->dv_left);
         h = fmin(h, fmin(0.5, left / a));
     } else if (f->nburn && f->burns[0].t > f->t) {
@@ -175,21 +243,17 @@ void flight_step(Flight *f, double max_h)
 
     if (thrusting) {
         Burn *b = &f->burns[0];
-        double used = b->throttle * ACCEL_MAX * h;
+        double used = fmin(b->throttle, f->cap) * ACCEL_MAX * h;
         b->done += used;
         f->dv_left -= used;
         if (b->done >= b->dv - 1e-6 || f->dv_left <= 1e-6) {
-            for (int i = 1; i < f->nburn; i++)
-                f->burns[i - 1] = f->burns[i];
-            f->nburn--;
+            pop_burn(f);
         }
     }
 
     double ma = moon_alt(f);
     if (ma < f->moon_best)
         f->moon_best = ma;
-    if (f->moon_best >= FLYBY_LOW && f->moon_best <= FLYBY_HIGH && ma > MOON_SOI)
-        f->flyby = 1;
     if (ma <= 0)
         f->status = HIT_MOON;
     else if (earth_alt(f) <= 40)    /* nothing this flimsy survives lower */

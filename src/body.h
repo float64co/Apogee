@@ -24,9 +24,12 @@ typedef struct {
     Spring s[MAX_SPRINGS];
     int nn, ns;
     int attached[MAX_NODES];    /* still connected to the bus */
+    int folded;                 /* arrays stowed: they carry no load */
 } Body;
 
 void body_init(Body *b);
+/* Make nothing breakable. */
+void body_toughen(Body *b);
 /* Run for dt seconds with thrust and drag, both in m/s^2. */
 void body_run(Body *b, double dt, double thrust, double drag);
 /* Worst strain as a fraction of the breaking strain, 0..1, for one part. */

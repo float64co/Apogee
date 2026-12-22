@@ -158,6 +158,10 @@ static void substep(Body *b, double thrust, double drag)
     for (int i = 0; i < b->nn; i++)
         if (b->attached[i])
             fx[i] -= net * b->n[i].m / mass;
+    if (b->folded)
+        for (int i = 0; i < b->nn; i++)
+            if (b->n[i].part == PANEL_L || b->n[i].part == PANEL_R)
+                fx[i] = 0;
 
     int snapped = 0;
     for (int i = 0; i < b->ns; i++) {
@@ -189,6 +193,12 @@ static void substep(Body *b, double thrust, double drag)
     }
     if (snapped)
         find_attached(b);
+}
+
+void body_toughen(Body *b)
+{
+    for (int i = 0; i < b->ns; i++)
+        b->s[i].limit = 100;
 }
 
 void body_run(Body *b, double dt, double thrust, double drag)
